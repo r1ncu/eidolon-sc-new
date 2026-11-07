@@ -206,7 +206,11 @@ def _safe_format(template: str, **fields: Any) -> str:
     except (KeyError, IndexError, ValueError):
         return template
 
-OWN_NUDGE = "（没有人叫你。你想说什么就说什么，不必接他们的话。）"
+OWN_NUDGE = (
+    "（没有人叫你。你想说什么就说什么，不必接他们的话。"
+    "说一件手上的事、刚注意到的东西，或者突然想到的一件小事；"
+    "换个方向，别重复刚才说过的。）"
+)
 """What stands in the user's place when the turn is a thought of her own.
 
 The last thing somebody said is *not* passed as the user message here, even though it is in
@@ -214,7 +218,10 @@ the transcript section. A model handed a line as its user message will answer it
 rules above say — so for this one turn the user message is a stage direction instead, and the
 room's chatter stays where it belongs: in 「刚才群里在说这些」, with 「不要回答」 next to it."""
 
-IDLE_NUDGE = "（群里安静了一会儿，没人说话。）"
+IDLE_NUDGE = (
+    "（群里安静了一会儿，没人说话。你可以自己起一句：说说手上的事、刚看到的东西，"
+    "或者一件突然想到的小事；换个方向，别重复刚才说过的。）"
+)
 """The same, when nobody has said anything at all."""
 
 LOVE_NUDGE = "（忽然想他了。没有人在跟你说话，是你自己拿起手机，先给他发一条。）"
