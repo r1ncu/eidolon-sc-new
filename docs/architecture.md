@@ -1744,6 +1744,7 @@ python3 serve.py --fake --port 8100
 | `QQ_OWNER_IDS` | 空 | 谁是「制作人」 |
 | `QQ_PRIVATE` | 0 | 要不要接私聊 |
 | `QQ_PRIVATE_IDS` | 空 | 谁能私聊（空 = 用 `QQ_OWNER_IDS`） |
+| `QQ_PRIVATE_OPEN` | 0 | 私聊对所有人开放，群临时会话也算（只在 `QQ_PRIVATE=1` 时有意义） |
 | `QQ_ONEBOT_WS` | `ws://127.0.0.1:3001` | 容器里是 `ws://napcat:3001` |
 | `QQ_ONEBOT_TOKEN` | 空 | 与 NapCat 里设的一致 |
 | `QQ_IGNORE_IDS` | 空 | 完全不理的号：消息不进 `heard`，也不回 |
