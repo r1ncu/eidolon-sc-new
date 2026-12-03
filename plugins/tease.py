@@ -14,7 +14,9 @@
 
 from __future__ import annotations
 
+import random
 from collections.abc import Callable
+from datetime import datetime, timezone
 from typing import Any
 
 from core.plugin import Plugin, Question, TurnContext
@@ -77,10 +79,13 @@ class Tease(Plugin):
         character: Callable[[], str] | None = None,
         pack: Callable[[str], Any] | None = None,
         log: Callable[[str], None] | None = None,
+        rng: Any | None = None,
     ) -> None:
         self._store = store
         self._character = character or (lambda: "")
         self._pack = pack
+        self._rng = rng or random.Random()
+        """挑哪一版「夹」。可注入，测试才钉得住「不连着用同一个」。"""
         """`pack(character_id) -> Pack`。「夹」是某一种人设才有的东西，
         规则写在她自己的包里（`packs/<id>/voice/tease.toml`）；没有就没有，
         绝不退回一套通用写法——那等于把她的招牌戴到别人脸上。"""
@@ -128,5 +133,41 @@ class Tease(Plugin):
             # 这十条已经夹过一次：额度用完，许可作废。计数压过判断——
             # 一句一句都夹的人，别人记不住她哪句是真的。
             return ()
-        self._log(f"tease: 这一句放她夹（{str(turn.conversation.user_id)[:8]}，{room}）")
-        return (Section(Slot.TURN, rule.hint, order=7, title="tease"),)
+        hint, index = self._choose(room, rule.hints)
+        self._log(
+            f"tease: 这一句放她夹（{str(turn.conversation.user_id)[:8]}，{room}，"
+            f"第 {index + 1}/{len(rule.hints)} 版）"
+        )
+        return (Section(Slot.TURN, hint, order=7, title="tease"),)
+
+    def _choose(self, room: str, hints: tuple[str, ...]) -> tuple[str, int]:
+        """挑一版，且**不跟上一轮重复**。
+
+        只随机还不够：四条里连着抽中同一条的概率是四分之一，那一次会显得她又卡在同一个
+        模板上。上一版记在 `qq_flags` 的 `tease:pick:<room>`——按房间分开，和额度一支笔
+        记两件事。读不出来（表都没有）就当没有上一版，随机挑。
+        """
+        if not hints:
+            return "", 0
+        if len(hints) == 1:
+            return hints[0], 0
+        key = f"tease:pick:{room}"
+        last = -1
+        try:
+            rows = self._store.query("SELECT value FROM qq_flags WHERE key = ?", (key,))
+            if rows:
+                last = int(str(rows[0]["value"]))
+        except Exception:  # 没有表、或者记的是脏值：当作没挑过
+            last = -1
+        rest = [i for i in range(len(hints)) if i != last] or list(range(len(hints)))
+        pick = self._rng.choice(rest)
+        try:
+            self._store.execute(
+                "INSERT INTO qq_flags (key, value, updated_at) VALUES (?, ?, ?)"
+                " ON CONFLICT(key) DO UPDATE SET value = excluded.value,"
+                " updated_at = excluded.updated_at",
+                (key, str(pick), datetime.now(timezone.utc).isoformat(timespec="seconds")),
+            )
+        except Exception:
+            pass
+        return hints[pick], pick

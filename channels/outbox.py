@@ -41,6 +41,21 @@ BREAKS = "。！？…\n！？"
 LIMIT = 900
 """Characters per message. QQ accepts far more; a wall of text is a wall of text."""
 
+RESUME_WINDOW = 600.0
+"""How old a queued message may be and still be worth saying, in seconds.
+
+A reply belongs to the minute it was written in. Ten minutes later the conversation has
+moved on, and a sentence answering something nobody remembers asking reads as a fault
+rather than as an answer. Rows older than this are dropped instead of replayed."""
+
+RESUME_MOST = 3
+"""How many queued messages one reconnect may replay.
+
+The queue exists so that a dropped socket costs a sentence. It must not turn a long outage
+into a wall: twenty lines arriving at once is not an answer, it is spam, and the group
+reads it as the bot having broken. Whatever the two limits exclude is dropped here rather
+than left to rot in the table."""
+
 DM = "dm:"
 """Marks a private target inside the queue's target column. The column was written when there
 was only one kind of chat; adding a prefix keeps the table — and anyone's existing rows —
@@ -67,6 +82,8 @@ class Outbox:
         gap: tuple[float, float] = (0.8, 1.5),
         retries: int = 2,
         resume_gap: float = 3.0,
+        resume_window: float = RESUME_WINDOW,
+        resume_most: int = RESUME_MOST,
         log: Callable[[str], None] | None = None,
         keep: Keep | None = None,
     ) -> None:
@@ -76,6 +93,8 @@ class Outbox:
         self._gap = gap
         self._retries = retries
         self._resume_gap = resume_gap
+        self._resume_window = resume_window
+        self._resume_most = resume_most
         self._log = log or (lambda line: None)
         self._keep = keep
         self._last = 0.0
@@ -137,14 +156,51 @@ class Outbox:
             self.sent += 1
         return len(chunks)
 
-    async def resend_pending(self) -> int:
-        """Whatever the last run did not manage to say, oldest first, slowly."""
+    async def resend_pending(self, *, window: float | None = None, most: int | None = None) -> int:
+        """Whatever the last run did not manage to say — but only what still belongs to now.
+
+        The queue exists so that a dropped socket costs a sentence, not so that an outage
+        comes back as a transcript. Two limits keep a reconnect honest (see `RESUME_WINDOW`
+        and `RESUME_MOST`):
+
+        - **Age.** Anything older than the window is dropped unsent. Ten minutes on, the
+          question it answered is gone; replaying it is noise, not a late reply.
+        - **Count.** At most `most` messages go out, keeping the *newest* ones — they are the
+          ones still in context — and sending them in their original order, so a reply that
+          was three bubbles still reads as three bubbles.
+
+        Rows that have already spent all five attempts are cleared here too: they can never
+        be selected again, so leaving them in the table only grows it forever.
+        """
+        window = self._resume_window if window is None else window
+        most = self._resume_most if most is None else most
+        now = time.time()
         rows = self._store.query(
-            "SELECT id, group_id, body, mention, reply_to, attempts FROM qq_outbox"
-            " WHERE state = 'pending' AND attempts < 5 ORDER BY id"
+            "SELECT id, group_id, body, mention, reply_to, attempts, created_at FROM qq_outbox"
+            " WHERE state = 'pending' ORDER BY id"
         )
+        if not rows:
+            return 0
+        stale = [
+            row
+            for row in rows
+            if int(row["attempts"] or 0) >= 5
+            or now - float(row["created_at"] or 0.0) > window
+        ]
+        stale_ids = {int(row["id"]) for row in stale}
+        fresh = [row for row in rows if int(row["id"]) not in stale_ids]
+        if len(fresh) > most:
+            # 留最新的：旧的即使还在窗口里，语境也已经过去了。
+            stale.extend(fresh[: len(fresh) - most])
+            fresh = fresh[len(fresh) - most :]
+        for row in stale:
+            self._store.execute("DELETE FROM qq_outbox WHERE id = ?", (row["id"],))
+        if stale:
+            self._log(
+                f"outbox: dropped {len(stale)} message(s) — too old or over the replay limit"
+            )
         done = 0
-        for row in rows:
+        for row in fresh:
             await asyncio.sleep(self._resume_gap)
             target, private = _decode(str(row["group_id"]))
             try:
@@ -178,6 +234,25 @@ class Outbox:
         except Exception as exc:
             self.failed += 1
             self._log(f"outbox: sticker failed ({type(exc).__name__}: {exc})")
+            return False
+        self.sent += 1
+        return True
+
+    async def send_record(self, target: str, file: str, *, private: bool = False) -> bool:
+        """One voice message. `file` is `base64://…` — same reason as pictures: the bytes
+        are made here and NapCat runs in another container.
+
+        Not queued, and deliberately: a sentence *spoken* ten minutes late is worse than one
+        never spoken — the queue exists for words that still answer something. NapCat turns
+        the mp3 into the silk NTQQ wants on its own (it ships ffmpeg), so nothing here has to
+        know that QQ's voice format is not mp3.
+        """
+        await self._pace()
+        try:
+            await self._push(target, [record_segment(file)], private)
+        except Exception as exc:
+            self.failed += 1
+            self._log(f"outbox: record failed ({type(exc).__name__}: {exc})")
             return False
         self.sent += 1
         return True

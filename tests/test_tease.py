@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import random
 import tempfile
 import unittest
 from datetime import datetime, timezone
@@ -26,6 +27,17 @@ HERS = """\
 marks = ["♡", "♥", "❤"]
 window = 10
 hint = "【夹子·这一句】他在逗你——这一句可以夹，说完下一句照旧嫌他。"
+"""
+
+MULTI = """\
+[tease]
+marks = ["♡"]
+window = 10
+hints = [
+"第一版：糖衣♡",
+"第二版：敬语带刺♡",
+"第三版：装听不懂♡",
+]
 """
 
 
@@ -67,6 +79,15 @@ class TestTheRuleIsHers(unittest.TestCase):
         self.assertFalse(rule.on)
         self.assertEqual(rule.marks, ())
         self.assertEqual(rule.hint, "")
+
+    def test_several_shapes_are_read_in_order(self):
+        """`hints` 是几个写法；`hint` 仍然给只认识单条的老调用方。"""
+        voice = self.root / "characters" / "packs" / "hers" / "voice"
+        (voice / "tease.toml").write_text(MULTI, encoding="utf-8")
+        rule = tease_rule(self.pack("hers"))
+        self.assertTrue(rule.on)
+        self.assertEqual(rule.hints, ("第一版：糖衣♡", "第二版：敬语带刺♡", "第三版：装听不懂♡"))
+        self.assertEqual(rule.hint, "第一版：糖衣♡")
 
     def test_the_helpers_take_her_numbers(self):
         self.assertEqual(marks_in("……开玩笑的♡", ("♡",)), True)
@@ -113,6 +134,26 @@ class TestThePermissionIsPerSentence(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(got), 1)
         self.assertIn("这一句可以夹", got[0].text)
         self.assertEqual(got[0].title, "tease")
+
+    async def test_the_shape_never_repeats_twice_in_a_row(self):
+        """几个变体不是摆设：连着三次，三次都不一样（上一版记在 qq_flags）。"""
+        voice = self.root / "characters" / "packs" / "hers" / "voice"
+        (voice / "tease.toml").write_text(MULTI, encoding="utf-8")
+        tease = Tease(
+            self.store,
+            tier=lambda *a, **k: "intimate",
+            character=lambda: "hers",
+            pack=lambda cid: Pack(self.root / "characters", cid),
+            rng=random.Random(5),
+        )
+        seen = []
+        for _ in range(6):
+            got = await tease.prompt_sections(self.turn(facts={"tease.want": True}))
+            seen.append(got[0].text)
+        self.assertEqual(len(seen), 6)
+        self.assertGreater(len(set(seen)), 1, "六次里该出现不止一版")
+        for before, after in zip(seen, seen[1:]):
+            self.assertNotEqual(before, after, "不能连着用同一版")
 
     async def test_a_sentence_that_is_not_teasing_closes_it(self):
         self.assertEqual(await self.sections(facts={"tease.want": False}), ())

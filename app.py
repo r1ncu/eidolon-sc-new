@@ -49,6 +49,7 @@ from plugins.status import ServiceStatus
 from plugins.stories import Stories
 from plugins.tease import Tease
 from plugins.voice import Voice
+from plugins.voicelines import VoiceLines
 
 USER_NAME = "制作人"
 
@@ -84,7 +85,11 @@ class App:
         self.store = Store(settings.db)
         self.characters = Characters(settings.characters, config=settings.characters_config)
         chat = llm or OpenAICompat(
-            base_url=settings.base_url, api_key=settings.api_key, model=settings.model
+            base_url=settings.base_url,
+            api_key=settings.api_key,
+            model=settings.model,
+            frequency_penalty=settings.frequency_penalty,
+            presence_penalty=settings.presence_penalty,
         )
         self.llm = chat
         # 判官开场和记忆抽取各有一处要提「作品」。它们不针对某一位角色，所以拿的是
@@ -109,7 +114,12 @@ class App:
         )
         self.profile = Profile(self.store)
         self.photos = Photos(self.store, settings.media, per_hour=settings.photos_per_hour)
-        self.voice = Voice(settings.fish_key, base_url=settings.fish_base_url or "https://api.fish.audio")
+        self.voice = Voice(
+            settings.fish_key,
+            base_url=settings.fish_base_url or "https://api.fish.audio",
+            proxy=settings.fish_proxy,
+            model=settings.fish_model,
+        )
         self.quota = Quota(
             self.store,
             turns_per_hour=settings.turns_per_hour,
@@ -125,6 +135,12 @@ class App:
         self.tease = Tease(
             self.store,
             tier=lambda uid, cid: self.affinity.tier(uid, cid, surface="group"),
+            character=self.qq_character,
+            pack=self.characters.pack,
+        )
+        # 声线：她有不止一副嗓子的时候（`packs/<id>/voice/voices.toml`），挑一副来说这一句。
+        # 没有那份文件的角色什么也不发生——不多问判官一句、提示词不多一段、语音用默认音色。
+        self.voicelines = VoiceLines(
             character=self.qq_character,
             pack=self.characters.pack,
         )
@@ -189,6 +205,7 @@ class App:
             self.voice,
             self.status,
             self.tease,
+            self.voicelines,
         ]
         if self.gifts is not None:
             plugins.append(self.gifts)

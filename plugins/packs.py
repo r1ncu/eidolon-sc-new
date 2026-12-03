@@ -71,8 +71,10 @@ _LAYOUT: dict[str, _Entry] = {
     "call-background": _Entry("assets/call-background.jpg", "backgrounds/{id}-call.jpg", inheritable=True),
     "tease": _Entry("voice/tease.toml", None),
     "tease-md": _Entry("voice/tease.md", None),
+    "voices": _Entry("voice/voices.toml", None),
     "tiers": _Entry("voice/tiers.toml", None),
     "night": _Entry("voice/night.toml", None, inheritable=True),
+    "topics": _Entry("voice/topics.toml", None, inheritable=True),
 }
 """最后几项没有旧路径：它们是后来才有的、而且**只属于某一种人设**。
 
@@ -144,15 +146,24 @@ class TeaseRule:
 
     三个字段都是这个角色自己的：记什么记号、几个消息算一轮额度、那一句怎么说。
     空规则 = 这个角色没有「营业声线披上去逗人」这回事，功能整体不生效。
+
+    `hints` 是那一句的**几个写法**（糖衣、敬语带刺、假夸、装听不懂……）。以前只有一个
+    `hint`，每轮注入的字一字不差，所以她夹起来永远是同一个形状——不是模型懒，是提示词
+    只有那一版。单条的老写法仍然认，读进来变成只有一条的 `hints`。
     """
 
     marks: tuple[str, ...] = ()
     window: int = 10
-    hint: str = ""
+    hints: tuple[str, ...] = ()
+
+    @property
+    def hint(self) -> str:
+        """第一条。只认识单条的老调用方（和测试）读这个。"""
+        return self.hints[0] if self.hints else ""
 
     @property
     def on(self) -> bool:
-        return bool(self.hint) and bool(self.marks)
+        return bool(self.hints) and bool(self.marks)
 
 
 def tease_rule(pack: Any) -> TeaseRule:
@@ -167,10 +178,14 @@ def tease_rule(pack: Any) -> TeaseRule:
         return TeaseRule()
     found = data.get("tease") or {}
     marks = tuple(str(one) for one in (found.get("marks") or ()) if one)
+    hints = tuple(str(one) for one in (found.get("hints") or ()) if one)
+    if not hints:
+        one = str(found.get("hint") or "")
+        hints = (one,) if one else ()
     return TeaseRule(
         marks=marks,
         window=max(1, int(found.get("window") or 10)),
-        hint=str(found.get("hint") or ""),
+        hints=hints,
     )
 
 
@@ -197,6 +212,9 @@ class NightRule:
     """第二天不用去时，几点上床。-1 = 没写（跟 `work` 一样）；0 = 午夜十二点。"""
     late: int = -1
     """在 `off` 之上最多再熬几小时。-1 = 没写（用通道默认）。"""
+    birthday_late: int = -1
+    """生日那一晚多熬几小时（`birthday` 写在 `characters.toml`）。-1 = 没写（通道默认 2）；
+    0 = 这位不过生日（十岁那版不该跟着熬到一点）。"""
     wake: int = -1
     """几点醒。-1 = 没写。"""
     cap: int = 0
@@ -243,6 +261,7 @@ def night_rule(pack: Any) -> NightRule:
     for name in _NIGHT_HOURS:
         found[name] = rest.get(name, data.get(name))
     found["late"] = rest.get("late", data.get("late", -1))
+    found["birthday_late"] = rest.get("birthday_late", data.get("birthday_late", -1))
     found["cap"] = rest.get("cap", data.get("cap", 0))
     found["enabled"] = rest.get("enabled", data.get("enabled", -1))
     for name in _NIGHT_TEXT:
@@ -274,10 +293,88 @@ def night_rule(pack: Any) -> NightRule:
         work=hour(found["work"]),
         off=hour(found["off"]),
         late=count(found["late"], -1),
+        birthday_late=count(found["birthday_late"], -1),
         wake=hour(found["wake"]),
         cap=count(found["cap"]),
         **{name: text(found[name]) for name in _NIGHT_TEXT},
     )
+
+
+@dataclass(frozen=True)
+class VoiceCue:
+    """一副嗓子：一个 Fish Audio 音色 id，加「什么时候用她」。
+
+    `marks` 是这一副嗓子的**记号**——她放甜面时爱用的那几个字（`♡`、`〜`）。语音合成时
+    只认记号，不再问任何模型：她说出来的那句话本身就是证据。
+
+    `when` 给判官看（「这一句她在放甜面吗」），`hint` 给她自己看（「这一句用甜的那面说」）。
+    两个描述都写在这一个地方，是因为它们必须指同一件事——分开写迟早对不上。
+    """
+
+    name: str = ""
+    id: str = ""
+    marks: tuple[str, ...] = ()
+    when: str = ""
+    hint: str = ""
+
+
+@dataclass(frozen=True)
+class VoicesRule:
+    """`packs/<id>/voice/voices.toml`：她不止一副嗓子的时候才写。
+
+    空规则 = 这个角色只有 `characters.toml` 里那一个 `voice_id`。这时候判官不多问一句、
+    提示词不多一段、语音不多算一次——「没有特殊声线的人不经过判断」。
+    """
+
+    lines: tuple[VoiceCue, ...] = ()
+
+    @property
+    def on(self) -> bool:
+        return any(line.id for line in self.lines)
+
+    def pick(self, text: str) -> VoiceCue | None:
+        """哪一副嗓子在说这一句：按文件里的顺序，第一个记号命中的。都没有就 None
+        （= 用默认那把）。"""
+        said = text or ""
+        for line in self.lines:
+            if line.id and any(mark in said for mark in line.marks):
+                return line
+        return None
+
+
+def voices_rule(pack: Any) -> VoicesRule:
+    """This character's extra voices, or an empty rule.
+
+    读在包装层而不是插件里，理由和 `tease_rule` 一样：通道挑嗓子、判官问问题，两边必须
+    看同一份文件。`marks` 写成一个字符串（`"♡、〜"`）或数组都认。
+    """
+    path = pack.path("voices") if pack is not None else None
+    if path is None:
+        return VoicesRule()
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return VoicesRule()
+    rows = data.get("voices") or ()
+    if isinstance(rows, dict):  # 只写了一副嗓子、写成表而不是数组，也认
+        rows = [rows]
+    lines: list[VoiceCue] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        marks = row.get("marks") or ()
+        if isinstance(marks, str):
+            marks = [part.strip() for part in marks.replace("，", "、").split("、")]
+        lines.append(
+            VoiceCue(
+                name=str(row.get("name") or ""),
+                id=str(row.get("id") or ""),
+                marks=tuple(str(one).strip() for one in marks if str(one).strip()),
+                when=str(row.get("when") or ""),
+                hint=str(row.get("hint") or ""),
+            )
+        )
+    return VoicesRule(lines=tuple(lines))
 
 
 def tier_lines(pack: Any) -> dict[str, str]:

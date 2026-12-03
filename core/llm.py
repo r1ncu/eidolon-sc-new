@@ -72,6 +72,8 @@ class OpenAICompat:
         model: str,
         timeout: float = 120.0,
         temperature: float | None = None,
+        frequency_penalty: float | None = None,
+        presence_penalty: float | None = None,
         open_stream: Any | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
@@ -79,6 +81,8 @@ class OpenAICompat:
         self._model = model
         self._timeout = timeout
         self._temperature = temperature
+        self._frequency_penalty = frequency_penalty
+        self._presence_penalty = presence_penalty
         self._open = open_stream or self._post
 
     def payload(self, messages: Sequence[ChatMessage]) -> dict[str, Any]:
@@ -89,6 +93,10 @@ class OpenAICompat:
         }
         if self._temperature is not None:
             body["temperature"] = self._temperature
+        if self._frequency_penalty is not None:
+            body["frequency_penalty"] = self._frequency_penalty
+        if self._presence_penalty is not None:
+            body["presence_penalty"] = self._presence_penalty
         return body
 
     async def stream(self, messages: Sequence[ChatMessage]) -> AsyncIterator[str]:

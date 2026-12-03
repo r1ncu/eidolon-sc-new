@@ -99,6 +99,24 @@ class TestCharacters(Base):
         self.assertIsNone(roster.avatar("x"))
         self.assertEqual(roster.character("x").color, "#8ab4f8")
 
+    def test_a_birthday_is_read_in_the_ways_people_write_it(self):
+        characters = self.root / "bday"
+        (characters / "sheets").mkdir(parents=True)
+        for cid in ("a", "b", "c", "d"):
+            (characters / "sheets" / f"{cid}.md").write_text(f"# {cid}\n", encoding="utf-8")
+        (characters / "characters.toml").write_text(
+            '[[characters]]\nid = "a"\nname = "甲"\nbirthday = "12-04"\n'
+            '[[characters]]\nid = "b"\nname = "乙"\nbirthday = "2/29"\n'
+            '[[characters]]\nid = "c"\nname = "丙"\nbirthday = "12月4日"\n'
+            '[[characters]]\nid = "d"\nname = "丁"\nbirthday = "13-40"\n',
+            encoding="utf-8",
+        )
+        roster = Characters(characters)
+        self.assertEqual(roster.character("a").birthday, (12, 4))
+        self.assertEqual(roster.character("b").birthday, (2, 29), "闰年那天出生是合法的")
+        self.assertEqual(roster.character("c").birthday, (12, 4))
+        self.assertIsNone(roster.character("d").birthday, "写坏了的月日当没写")
+
     def test_a_colour_that_is_not_hex_falls_back(self):
         characters = self.root / "bad"
         characters.mkdir()
@@ -1021,6 +1039,25 @@ class TestVoice(Base):
         voice = Voice("key", open_post=lambda payload: b"x")
         answer = asyncio.run(voice.routes()[("POST", "/api/voice")]({}, {"text": "やあ"}))
         self.assertEqual(answer["error"], "voice.needs_text_and_voice")
+
+    def test_the_request_asks_for_the_new_model_at_full_quality(self):
+        """像不像，一半在参数上。s1 念同一个 voice_id 就不像本人（20261119 实测），
+        采样率不传时 Fish Audio 自己挑一个，听感也更薄。"""
+        seen: dict = {}
+        voice = Voice("key", open_post=lambda payload: seen.update(payload) or b"ID3")
+
+        voice.speak("こんにちは", "v1")
+
+        self.assertEqual(voice.model, "s3-pro-free", "默认给免费档里最新的一代")
+        self.assertEqual(seen["sample_rate"], 44100)
+        self.assertEqual(seen["mp3_bitrate"], 128)
+        self.assertEqual(seen["format"], "mp3")
+        self.assertEqual(seen["reference_id"], "v1")
+        self.assertEqual(seen["text"], "こんにちは")
+
+    def test_the_model_can_be_chosen(self):
+        voice = Voice("key", model="drama-3", open_post=lambda payload: b"ID3")
+        self.assertEqual(voice.model, "drama-3", "drama-3 才读配对标签，通道要靠它判断")
 
 
 class TestServiceStatus(Base):

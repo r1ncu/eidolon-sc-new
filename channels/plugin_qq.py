@@ -31,6 +31,7 @@ from . import draw
 from . import qzone_web as web
 from . import romance
 from . import stickers as pack
+from . import topics as topics_file
 from .flags import Flags
 from .config import QQConfig
 from .digest import DM as DIGEST_DM, GROUP as DIGEST_GROUP
@@ -308,7 +309,14 @@ class QQService(Plugin):
     # ---- the plugin surface
 
     def migrations(self) -> Sequence[str]:
-        return (*who.SCHEMA, *box.SCHEMA, *pack.SCHEMA, *space.SCHEMA, *replies.SCHEMA)
+        return (
+            *who.SCHEMA,
+            *box.SCHEMA,
+            *pack.SCHEMA,
+            *space.SCHEMA,
+            *replies.SCHEMA,
+            *topics_file.SCHEMA,
+        )
 
     def capabilities(self) -> dict[str, Any]:
         return {

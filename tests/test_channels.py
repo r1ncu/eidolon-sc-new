@@ -63,6 +63,7 @@ age = 20
 adult = true
 plove = 3
 heavy = 3
+voice_id = "v-test"
 
 [[characters]]
 id = "young"
@@ -1019,6 +1020,60 @@ class TestPrivate(ChannelCase):
         self.assertTrue(self.client.texts)
 
 
+class TestTheOutboxDoesNotReplayTheWholeOutage(ChannelCase):
+    """掉线一次攒几十条、重连时一字不落地吐出来，群里看到的就是刷屏。
+
+    队列的意义是「掉线让一句话迟到」，不是「把整段掉线重播一遍」。两条线管住它：
+    太老的不发（语境已经过去），太多的只留最新几条（旧的也没人记得在说什么）。
+    """
+
+    def queue(self, body: str, *, age: float = 0.0, attempts: int = 0) -> None:
+        self.app.store.execute(
+            "INSERT INTO qq_outbox (group_id, body, mention, reply_to, state, attempts, created_at)"
+            " VALUES ('100', ?, '', '', 'pending', ?, ?)",
+            (body, attempts, time.time() - age),
+        )
+
+    def pending(self) -> list[str]:
+        rows = self.app.store.query("SELECT body FROM qq_outbox ORDER BY id")
+        return [str(row["body"]) for row in rows]
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.outbox._resume_gap = 0.0
+
+    async def test_a_message_from_half_a_day_ago_is_dropped_not_replayed(self):
+        self.queue("十个小时前想说的话", age=36000)
+        done = await self.outbox.resend_pending()
+        self.assertEqual(done, 0, "过了十分钟就已经不是回答了，是噪音")
+        self.assertEqual(self.client.texts, [])
+        self.assertEqual(self.pending(), [], "丢掉的行不能留在表里等着下次再被捡起来")
+
+    async def test_only_the_newest_few_survive_the_replay_limit(self):
+        for index in range(6):
+            self.queue(f"第{index}条")
+        done = await self.outbox.resend_pending()
+        self.assertEqual(done, outbox.RESUME_MOST, "一次重连最多补几条，不能条数不设限")
+        self.assertEqual(
+            self.client.texts,
+            [f"第{index}条" for index in range(6 - outbox.RESUME_MOST, 6)],
+            "留最新的几条，而且按原来的先后顺序发出去",
+        )
+        self.assertEqual(self.pending(), [])
+
+    async def test_a_row_that_used_up_its_attempts_is_cleared(self):
+        self.queue("发不出去的那条", attempts=5)
+        done = await self.outbox.resend_pending()
+        self.assertEqual(done, 0)
+        self.assertEqual(self.pending(), [], "五次都没成，它永远不会再被选中，留着只会撑大表")
+
+    async def test_a_fresh_failure_is_still_delivered(self):
+        self.queue("刚刚没发出去的", age=30)
+        done = await self.outbox.resend_pending()
+        self.assertEqual(done, 1, "窗口之内该补的还是要补")
+        self.assertEqual(self.client.texts, ["刚刚没发出去的"])
+
+
 class PrivateConfigCase(unittest.TestCase):
     def test_private_ids_override_the_owner_list(self):
         config = QQConfig(owners=("42",), private=True, private_ids=("77",))
@@ -1293,6 +1348,14 @@ class AmbientCase(ChannelCase):
 
 
 class TestAmbient(AmbientCase):
+    def test_the_silence_nudge_names_the_day(self):
+        """主动开口要有个具体的今天——没有的话，模型只会翻来覆去说冬季意象。"""
+        from channels.ambient import _idle_nudge
+
+        text = _idle_nudge(self.channel)
+        self.assertIn("10 月 30 日", text)
+        self.assertIn("星期五", text)
+
     async def test_a_message_nobody_addressed_her_to_is_usually_left_alone(self):
         self.channel.config = QQConfig(
             enabled=True, groups=("100",), self_id="999", character="test",
@@ -1308,7 +1371,9 @@ class TestAmbient(AmbientCase):
         self.assertTrue(self.client.texts, "she joined in")
         kinds = [segment["type"] for segment in self.client.calls[0][1]["message"]]
         self.assertNotIn("at", kinds, "an interjection does not @ anyone")
-        self.assertNotIn("reply", kinds, "and does not quote")
+        # 引用与否看这一轮是「接别人的话」（引用）还是「自己的念头」（不引用，见
+        # `ambient_own_p`），所以这里不断言 reply —— 那条路径由
+        # `test_an_interjection_quotes_the_line_it_answers` 单独钉住。
 
     async def test_she_is_given_the_lines_she_just_read(self):
         seen: dict = {}
@@ -1385,6 +1450,100 @@ class TestAmbient(AmbientCase):
         kinds = [segment["type"] for segment in self.client.calls[-1][1]["message"]]
         self.assertNotIn("image", kinds, "she does not send a different sticker instead")
         self.assertIn("上班", self.client.texts[-1])
+
+
+class FakeVoice:
+    """一条买得起的嗓子：要么好用，要么关着，要么坏在那一天。"""
+
+    def __init__(self, *, ready: bool = True, audio: bytes = b"ID3-fake-mp3", error=None):
+        self.ready = ready
+        self.audio = audio
+        self.error = error
+        self.said: list[tuple[str, str]] = []
+
+    def speak(self, text: str, voice_id: str) -> bytes:
+        self.said.append((text, voice_id))
+        if self.error is not None:
+            raise self.error
+        return self.audio
+
+
+class TestSheCanSayItOutLoud(AmbientCase):
+    """主动搭话时偶尔改念出来——发过去的是一条没有字幕的语音，不是文字后面挂一段音频。"""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.voice = FakeVoice()
+        self.app.voice = self.voice
+        self.channel.config = replace(
+            self.channel.config, ambient_voice_p=1.0, voice=True
+        )
+
+    async def speak_once(self) -> None:
+        """两条别人说的话，够她接一句。"""
+        await self.quiet("今日は寒いね", message_id="a")
+        await self.quiet("ほんと寒い", message_id="b")
+
+    def kinds(self) -> list[str]:
+        return [
+            str(segment.get("type") or "")
+            for _, params in self.client.calls
+            for segment in params.get("message", [])
+        ]
+
+    def records(self) -> list[str]:
+        return [
+            str(segment["data"]["file"])
+            for _, params in self.client.calls
+            for segment in params.get("message", [])
+            if segment.get("type") == "record"
+        ]
+
+    async def test_an_interjection_can_arrive_as_a_voice_message(self):
+        await self.speak_once()
+        self.assertIn("record", self.kinds())
+        self.assertNotIn(
+            "早上好", self.client.texts, "念出来的那句就不再打成文字，否则同一句话说了两遍"
+        )
+
+    async def test_she_speaks_the_japanese_in_her_own_voice(self):
+        await self.speak_once()
+        self.assertTrue(self.voice.said, "应该念了一次")
+        said, voice_id = self.voice.said[0]
+        self.assertEqual(voice_id, "v-test", "音色来自角色配置")
+        self.assertIn("おはよう", said, "念的是 <ja>，不是给人看的 <zh> 字幕")
+        self.assertNotIn("早上好", said)
+
+    async def test_the_audio_travels_inline_because_napcat_is_another_container(self):
+        await self.speak_once()
+        files = self.records()
+        self.assertTrue(files)
+        self.assertTrue(files[0].startswith("base64://"))
+
+    async def test_a_voice_that_breaks_still_says_it_in_text(self):
+        self.voice.error = RuntimeError("fish is down")
+        await self.speak_once()
+        self.assertNotIn("record", self.kinds())
+        self.assertTrue(self.client.texts, "嗓子坏了，话还是要说")
+
+    async def test_without_a_voice_key_she_simply_types(self):
+        self.app.voice = FakeVoice(ready=False)
+        await self.speak_once()
+        self.assertNotIn("record", self.kinds())
+        self.assertTrue(self.client.texts)
+        self.assertEqual(self.voice.said, [], "没有嗓子就不该去合成")
+
+    async def test_the_master_switch_off_means_she_never_speaks(self):
+        self.channel.config = replace(self.channel.config, voice=False)
+        await self.speak_once()
+        self.assertNotIn("record", self.kinds())
+        self.assertTrue(self.client.texts)
+
+    async def test_answering_somebody_is_never_a_voice_message(self):
+        # 有人 @ 她：那是在回答，不是在凑过来讲话。概率调到 1 也不该念。
+        await self.say(event(text="ねえ", message_id="ask"))
+        self.assertNotIn("record", self.kinds())
+        self.assertTrue(self.client.texts)
 
 
 class TestBotAccounts(ChannelCase):
@@ -1666,6 +1825,31 @@ class TestSheRemembersWhatSheSaid(AmbientCase):
         self.assertIn(qq_module.SELF_LINE, text, "下一轮要看得见「我刚才说过」")
         self.assertIn("早上好", text)
         self.assertIn("それってどういうこと", text, "别人的话也照旧在")
+
+    async def test_an_interjection_quotes_the_line_it_answers(self):
+        """群里接别人的话要引用那一条：看得出她在回谁，不是凭空冒出来的一句。"""
+        # 关掉「自己的念头」那条路（ambient_own_p 默认 0.35 会随机走它，那里不引用），
+        # 让这一轮确定是「接别人的话」。
+        self.channel.config = replace(self.channel.config, ambient_own_p=0.0)
+        self.judge('{"speak": true, "to": 1}')
+        await self.quiet("新曲のMV見た？", message_id="a")
+        await self.quiet("まだ見てない", qq="44", message_id="b")
+        sends = [params for action, params in self.client.calls if action == "send_group_msg"]
+        self.assertTrue(sends, "她接了一句")
+        reply = [seg for seg in sends[0]["message"] if seg.get("type") == "reply"]
+        self.assertEqual(len(reply), 1, "第一条带着引用")
+        self.assertEqual(reply[0]["data"]["id"], "a", "引用的是她接的那一条")
+
+    async def test_a_thought_of_her_own_quotes_nobody(self):
+        """own（她自己想说点什么）不是搭话：不引用任何人的话。"""
+        self.judge('{"speak": true, "to": 1}')
+        self.channel.config = replace(self.channel.config, ambient_own_p=1.0)
+        await self.quiet("雨だね", message_id="a")
+        await self.quiet("そうだね", qq="44", message_id="b")
+        sends = [params for action, params in self.client.calls if action == "send_group_msg"]
+        self.assertTrue(sends, "她自己说了一句")
+        reply = [seg for seg in sends[0]["message"] if seg.get("type") == "reply"]
+        self.assertEqual(reply, [], "自己的想法不引用别人")
 
     async def test_she_does_not_answer_herself(self):
         await self.quiet("新曲のMV見た？", message_id="a")
@@ -5875,6 +6059,52 @@ class TestTheHoursSheKeeps(AmbientCase):
         self.assertTrue(self.channel.resting(self.local(2026, 10, 28, 23, 30)))
         self.assertTrue(self.channel.resting(self.local(2026, 10, 29, 0, 30)), "还在那一觉里")
         self.assertTrue(self.channel.resting(self.local(2026, 10, 29, 8, 59)))
+
+    def birthday(self, month: int, day: int) -> None:
+        """让「test」这个角色那天过生日（改内存里那一份，不动测试用的 characters.toml）。"""
+        roster = self.app.characters
+        roster._by_id["test"] = replace(roster.character("test"), birthday=(month, day))
+
+    def test_a_birthday_night_is_not_over_at_eleven(self):
+        """生日那一晚不看第二天上不上班：周三（明天周四要上班）也往后推两小时。"""
+        self.config()
+        self.birthday(10, 28)
+        self.assertFalse(self.channel.resting(self.local(2026, 10, 28, 23, 30)), "生日还没睡")
+        self.assertFalse(self.channel.resting(self.local(2026, 10, 29, 0, 30)), "还在过生日")
+        self.assertTrue(self.channel.resting(self.local(2026, 10, 29, 1, 30)), "两点前睡了")
+        self.assertFalse(self.channel.resting(self.local(2026, 10, 29, 9, 0)), "早上还是九点醒")
+
+    def test_another_days_birthday_changes_nothing(self):
+        self.config()
+        self.birthday(10, 29)
+        self.assertTrue(self.channel.resting(self.local(2026, 10, 28, 23, 30)))
+
+    def test_the_birthday_grace_is_a_floor_not_an_extra(self):
+        """休息日骰子掷到 0，生日仍然保底两小时；掷到 3 就按 3，不相加。"""
+        self.config()
+        self.birthday(10, 30)
+        self.dice("2026-10-30", 0)
+        self.assertFalse(self.channel.resting(self.local(2026, 10, 30, 23, 30)), "生日保底两小时")
+        self.assertTrue(self.channel.resting(self.local(2026, 10, 31, 1, 30)))
+        self.dice("2026-11-06", 3)
+        self.birthday(11, 6)
+        self.assertFalse(self.channel.resting(self.local(2026, 11, 7, 1, 0)), "掷到 3 就熬 3 小时")
+        self.assertTrue(self.channel.resting(self.local(2026, 11, 7, 2, 30)))
+
+    def test_a_character_can_skip_her_own_birthday(self):
+        """`night.toml` 写 `birthday_late = 0` 就是「这位不过生日」。"""
+        self.config()
+        self.birthday(10, 28)
+        self.channel._night = pack_file.NightRule(work=23, wake=9, birthday_late=0)
+        self.assertTrue(self.channel.resting(self.local(2026, 10, 28, 23, 30)))
+
+    def test_the_birthday_grace_still_stops_at_three(self):
+        """写多大都不通宵：封顶 `MAX_LATE_HOURS`（凌晨三点）。"""
+        self.config()
+        self.birthday(10, 28)
+        self.channel._night = pack_file.NightRule(work=23, wake=9, birthday_late=9)
+        self.assertFalse(self.channel.resting(self.local(2026, 10, 29, 2, 59)))
+        self.assertTrue(self.channel.resting(self.local(2026, 10, 29, 3, 1)))
 
     def test_a_bedtime_after_midnight_belongs_to_the_next_day(self):
         """凌晨 1 点才睡的人：正午问「睡了吗」，不能答「在睡」。

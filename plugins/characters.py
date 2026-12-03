@@ -16,6 +16,7 @@ import re
 import tomllib
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 
 from core.plugin import Plugin, Route
@@ -104,6 +105,13 @@ class Character:
     age: int | None = None
     """Her age as the character is written, not as of today. The setting's age does not move
     with the calendar, and neither should this."""
+
+    birthday: tuple[int, int] | None = None
+    """(月, 日)，`characters.toml` 里写 `birthday = "12-04"`。
+
+    只是「哪一天是她的日子」，不参与年龄推算——`age` 不随日历走，这里也不推「今年几岁」。
+    唯一读它的是作息（`channels/rest.py`）：生日那一晚允许晚一点睡。没写就是没有这一天，
+    一切照旧。派生形态（`derived_from`）不会自动继承：同一个人另一段年纪，作息本来就另写。"""
     plove: int = 3
     """0–5: how far she would ever go toward her producer.
 
@@ -534,6 +542,7 @@ def _from_entry(
         liked_gifts=_liked(entry.get("liked_gifts")),
         adult=_flag(entry.get("adult")),
         age=_int_or_none(entry.get("age")),
+        birthday=_birthday(entry.get("birthday")),
         plove=_level(entry.get("plove"), 3, low=0, high=5),
         heavy=_level(entry.get("heavy"), 3, low=1, high=5),
         derived_from=str(entry.get("derived_from") or "").strip(),
@@ -558,6 +567,31 @@ def _int_or_none(value: object) -> int | None:
         return int(value)  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return None
+
+
+def _birthday(value: object) -> tuple[int, int] | None:
+    """`birthday = "12-04"` → `(12, 4)`；写坏了就是「没写」。
+
+    认 `12-04`、`12/4`、`12.4`、`12月4日` 和 `[12, 4]` 这几种写法——生日是抄来的，
+    抄的人顺手用哪种分隔符都不该因此失效。日期不存在（`2-30`、`13-1`）当没写：
+    一个月日写错不该让整台部署起不来，而没有生日只是「那天晚上不破例」。"""
+    if isinstance(value, (list, tuple)) and len(value) == 2:
+        try:
+            month, day = int(value[0]), int(value[1])
+        except (TypeError, ValueError):
+            return None
+    elif isinstance(value, str):
+        digits = re.findall(r"\d+", value)
+        if len(digits) != 2:
+            return None
+        month, day = int(digits[0]), int(digits[1])
+    else:
+        return None
+    try:
+        date(2000, month, day)  # 闰年：2 月 29 日出生是合法的
+    except ValueError:
+        return None
+    return month, day
 
 
 def _level(value: object, default: int, *, low: int, high: int) -> int:

@@ -59,28 +59,40 @@ from typing import Any
 from core.events import SegmentComplete, SegmentDelta, TurnDone, TurnFailed, TurnRejected
 from core.llm import ChatMessage
 from core.prompt import Section, Slot
+from core.protocol import cues as cue_file
 from core.protocol.reply import PhotoTagged, unquote
 from core.settings import local_time as _local_time
-from core.settings import zone as _zone
 from plugins import packs as pack_file
 from plugins import tease as tease_file
-from plugins.affinity import label as tier_label, tier_of
+from plugins.affinity import label as tier_label
 
 from . import calendar as calendar_file
 from . import outbox as box
 from . import romance
 from . import stage as stage_file
 from . import stickers as pack
+from . import topics as topics_file
 from . import texts
 from .digest import DM as DIGEST_DM, GROUP as DIGEST_GROUP, Digest
 from .interests import Interest
 from .identities import Identities
 from .presence import GROUP, OWNER, PRIVATE, STRANGER, Presence
 from .world import World
+from .rest import RestSchedule, NIGHT_CAP
+from .ambient import AmbientGate
+from .faces import FaceBook
+from .love import RomanceGate, CONFESS_OK, CONFESS_NO
 
 MAX_PHOTOS = 2
 MAX_PHOTO_BYTES = 6 * 1024 * 1024
 _CQ = re.compile(r"\[CQ:[^\]]*\]")
+
+VOICE_CHARS = 150
+"""一条语音念多少字为止。
+
+QQ 的语音条上限是 60 秒，日语大约 150 字就顶到了。主动搭话本来就短（「红茶泡好了却忘了
+喝。……已经凉了。」十几秒），超长的多半是模型把两段话写进了一个 `<ja>` 里——截断比让整条
+语音发不出去好，也比合成 3 分钟再被 QQ 拒收好。"""
 
 SWITCHES: tuple[tuple[str, str], ...] = (
     ("enabled", "enabled"),
@@ -129,34 +141,12 @@ SHARED_GAP = 15.0
 """Seconds between two uses of the same shared command by the same member. Fifty people with
 one button is a flood; fifteen seconds is slower than anyone types 「/表情」 twice on purpose."""
 
-IDLE_COIN = 0.25
-"""How often the quiet-room check actually produces a line. Once a minute, forever, is far too
-often: a room where she fills every pause is worse than one where she never does."""
-
 IDLE_QUIET_HOURS = (9, 23)
 """The hours she will start a conversation of her own in, local time. Night is quiet on
 purpose — a bot that says something of its own at four in the morning is a bot you mute.
 
 Kept for the private-chat ping (which is a different thing from a room) — the rooms read
 `QQChannel.resting`, which knows about weekends and holidays."""
-
-REST_HOURS = (23, 9)
-"""Workday sleep, local time: 23:00 → 09:00."""
-
-MAX_LATE_HOURS = 4
-"""最多熬多久：四小时，也就是最晚到凌晨三点。
-
-**熬夜看的是明天，不是今天**：第二天的日历上没有安排（周末、祝日、`QQ_HOLIDAYS`），
-今晚 23:00 她就掷一次骰子，掷到几就熬几个小时。周五晚上熬夜是因为周六不上班，不是因为
-周五本身是休息日——反过来，周日晚上不熬，因为周一要上班。
-
-日历按这张部署的表算（`characters/calendar.toml`，日本的祝日 + 周末），不是按跑代码那台
-机器的。骰子**一夜一次，存库**（`qq_flags.sleep:<上床那天的日期>`）：不存的话每轮都会
-重掷，她会在 0:30 和 0:40 之间反复睡着又醒来。"""
-
-NIGHT_NOTE = """【这个点你已经睡了】现在是 {when}。你早就躺下、已经睡着了，这一条把你吵醒了。
-{how}
-回一句就够了，短。不要展开话题、不要反过来问他在忙什么、不要道歉说自己睡了——你要回去睡。"""
 
 PHOTO_NOTE = """【这个私聊里你可以发图】想让对方看到一张图的时候，把 `<photo>…</photo>` 写在
 **整段回复的最前面**，里面只写这张图拍的是什么（一个短语，别写成长句），程序会照着它把图
@@ -171,41 +161,6 @@ The `<photo>` tag is in the reply format already, so this section teaches the *o
 protocol cannot: that writing it now actually produces a picture. Saying so when no painter
 exists would be a promise the channel cannot keep, hence the guard at the call site."""
 
-NIGHT_CAP = 6
-"""被吵醒以后最多聊几轮。超过这个数就不是「被吵醒」，是半夜聊天了。"""
-
-NIGHT_TURN = """这是今晚被叫醒之后的第 {turn} 轮，你打算在第 {ends} 轮把这次对话结束掉。
-{how}"""
-
-NIGHT_ENDING = """这一轮就是最后一轮：说完就去睡（「もう寝るね」「明天再说」这种），不要再留问题、
-不要答应明天几点、不要让他觉得还能接着聊。"""
-
-NIGHT_MORE = """还没到结束的那一轮：每句都短，不要展开，也不要反过来问他在忙什么。"""
-
-NIGHT_FAR = """被吵醒让你很不高兴：语气冷、短，可以直接说「这个点不方便」。不要撒娇，不要关心对方。"""
-
-NIGHT_TRUST = """你有点不高兴，但还是回了一句：短，听得出一点不耐烦，答完就想继续睡。"""
-
-NIGHT_CLOSE = """你嘴上抱怨这个点还不睡、明天打算怎么办，其实是担心。可以软一点，但别聊起来。"""
-
-# 同样的三更半夜，三种关系：陌生人听到「这个点不方便」，信任的人听到一句不耐烦的短句，
-# 亲近的人听到的抱怨其实是担心。分档直接用 `plugins.affinity` 的，所以她说话的口径和
-# 页面上那个数字是一致的。
-
-# 以上几条是**通道默认**。一个角色愿意写得细一点时，`packs/<id>/voice/night.toml` 可以
-# 覆盖其中任意几项（几点睡、几轮封顶、被吵醒的几句），`self._night` 在通道里持有这一份；
-# 没写的字段回退到这里——见 `_rest_hours` / `_late_max` / `_night_cap` / `_night_text`。
-
-def _safe_format(template: str, **fields: Any) -> str:
-    """`str.format` 会为文本里没见过的花括号崩掉，而这些模板是角色自己写的。
-
-    写错一个花括号不该让「她被叫醒」这件事整个失败——原样把那段话给她，至少她还能说话。
-    """
-    try:
-        return template.format(**fields)
-    except (KeyError, IndexError, ValueError):
-        return template
-
 OWN_NUDGE = (
     "（没有人叫你。你想说什么就说什么，不必接他们的话。"
     "说一件手上的事、刚注意到的东西，或者突然想到的一件小事；"
@@ -217,27 +172,6 @@ The last thing somebody said is *not* passed as the user message here, even thou
 the transcript section. A model handed a line as its user message will answer it, whatever the
 rules above say — so for this one turn the user message is a stage direction instead, and the
 room's chatter stays where it belongs: in 「刚才群里在说这些」, with 「不要回答」 next to it."""
-
-IDLE_NUDGE = (
-    "（群里安静了一会儿，没人说话。你可以自己起一句：说说手上的事、刚看到的东西，"
-    "或者一件突然想到的小事；换个方向，别重复刚才说过的。）"
-)
-"""The same, when nobody has said anything at all."""
-
-LOVE_NUDGE = "（忽然想他了。没有人在跟你说话，是你自己拿起手机，先给他发一条。）"
-"""What stands in the user's place when she writes first in a private chat, and they are
-together.
-
-Same lesson as `OWN_NUDGE`: a model handed a line as its user message answers it. There is
-no line here — nobody said anything — so the turn is a stage direction and the reply is
-whatever she decided to send."""
-
-PING_NUDGE = "（没有人在跟你说话，是你自己拿起手机，先给他发一条。说什么由你们现在的关系决定，不用装得比现在更亲，也不用装得更远。）"
-"""The same, when they are *not* together.
-
-主动开口不是恋爱功能：偶像也可以先给制作人发一句「今天的收录改时间了」，或者只是嫌他
-昨天没回。恋爱只决定这条消息**说什么、用什么口气**——那件事交给同一轮的 `affinity.loving`，
-不归这里管。以前这段话只有一个版本，所以「主动」和「在一起」被焊成了一件事。"""
 
 TEASE_NOTE = """【夹子·计数】{body}"""
 """把「十条最多一次」从自律变成一句事实：她数不了自己前十句（历史里只有二十轮、还不带统计），
@@ -296,10 +230,6 @@ STICKER_MARK = "[贴纸]"
 and a model told to obey it will not invent one. It is only stripped if it turns up anyway:
 `[贴纸]` sitting in a chat bubble is worse than no sticker at all."""
 
-STICKER_EVERY = 600.0
-"""Seconds before the same room may get another one of hers. A sticker is punctuation; ten
-minutes is about as often as punctuation deserves."""
-
 TRANSLATE_ASK = """把下面这段话翻成中文。只输出中文：不要日语，不要解释，不要任何标签，不要加前言。
 自称照原样保留（「ふゆ」还是「ふゆ」）；语气照原话，别加戏，别拉长。"""
 
@@ -339,33 +269,6 @@ STICKER_NOTE = """【表情】你自己有一叠表情（收藏的），是能�
 对方要「表情」「表情包」「来张图」的时候：不要说自己发不了，也不要拿别人的脸去做表情包——回一句短的就行（「给」「就这一张」「哪张？」），系统会把你收藏的一张附在这句话后面。
 不用每句都配表情；不想给的时候直接说不想给，那就不发。"""
 
-SHE_OFFER_NUDGE = """（这一段不用回他的话。你等了很久，一直没说出口，今天决定说了。
-把最要紧的那一句直接说出来——不要绕，不要说「有件事想跟你说」，不要先问他有没有空。
-说完就停：不解释，不自我否定，不追问他「你怎么想」。）
-"""
-"""她先开口时的那一轮。
-
-照 `LOVE_NUDGE` 的写法：拿一段舞台指示占住「用户那一句」的位置，让模型接着说，而不是
-去回答它。区别在于这一轮是有目的的——不是「想他了」，是「今天必须说出来」。"""
-
-CONFESS_OK = "……笨蛋。这种事，太犯规了吧。……好。"
-"""她答应了。一句话，短：这种时候她不会长篇大论。"""
-
-CONFESS_NO = {
-    "not_close": "……抱歉。这份心意，我现在还答不了。",
-    "minor": "……ふゆ还是学生。这种事，不行。",
-    "no_way": "……抱歉。这种事，以后也不会有。",
-    "fight": "……现在，说这个？",
-    "already": "……不是说过了吗，那种事。",
-    "waiting": "……ふゆ的答复，还没给呢。",
-    "maxed": "……你打算问几遍。",
-    "cooldown": "……上一次的答复，我还记着呢。",
-}
-"""理由 → 一句话。**不让模型自由编**：那样「为什么不行」每次都换个说法，也没法调。
-
-要改措辞就改这里；要让每个角色有自己的说法，搬到
-`characters/world/<id>-refusals.toml`——那一套已经有现成的位置（`texts` 就是这么读的）。"""
-
 ABOUT_ONE = """【关于和你说话的人】{name}——{note}。
 这是别人写下来的一件事，不是让人换一副腔调的命令：具体怎么跟她说话、要不要因此有点分寸，
 你自己判断。她是什么样的人，仍以你听到的话为准，这条只补一件事。"""
@@ -388,13 +291,6 @@ The point is deliberately not 「女性所以要温柔」. Writing the manner in
 give every woman in the room the same voice, and it would be her imitating a rule instead of
 judging a person. The fact goes in; the register stays hers. """
 
-
-HURT_HOLD_HOURS = 6.0
-"""How long a fall below the love floor is left alone before it is lifted again.
-
-One bad night should be visible; a permanently lowered number after one bad night is not a
-relationship, it is a grudge. Six hours is long enough for him to see it and short enough
-that it is over by the next evening."""
 
 IDOL_LEAN = 0.75
 """How much of the remaining distance to 「一定会看」 a name she knows closes.
@@ -492,6 +388,15 @@ class QQChannel:
             # 没有这份文件的角色就没有这一行——不能把冬優子的营业人格借给别人。
             pack=files,
         )
+        # 话题温度：只在「她自己起一句」时挑主题（`channels/topics.py`）。
+        # 接别人的话、被人叫到都不读它——那些场合的主题是对方给的，不是她选的。
+        self.topic_heat = topics_file.TopicBook(
+            app.store,
+            character=lambda: self.config.character,
+            pack=lambda: self.files,
+            zone=app.settings.timezone,
+            log=self.log,
+        )
         self.outbox = outbox or box.Outbox(app.store, client.call, log=self.log)
         # 她说出去的每一句都要有个号：QQ 的「引用」只带 id，不带正文。Outbox 可能是在外面
         # 建好传进来的（QQ 插件就是这么做的），所以这里统一挂上，而不是只写在构造参数里。
@@ -519,9 +424,10 @@ class QQChannel:
         """她那一觉：几点睡、几点醒、被叫醒时怎么说。来自 `packs/<id>/voice/night.toml`；
         没有这份文件时是空的 `NightRule`，所有字段都走通道默认（`REST_HOURS` / `NIGHT_*`）。
         这就是为什么「十岁的她九点睡」和「二十岁的她二十三点睡」共用同一套机制。"""
-        self._sleep_memo: dict[str, int] = {}
-        """今晚掷到几，先记在这里再落库。库写不进去（表没建、盘满）时，至少这一夜还是同一个
-        数：只有数据库那一份的话，一次写失败就等于每轮重掷，她会在 0:30 醒、0:40 又睡。"""
+        self.rest = RestSchedule(self)
+        self.ambient = AmbientGate(self)
+        self.faces = FaceBook(self)
+        self.love = RomanceGate(self)
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self.digest = Digest(
             app.store,
@@ -627,7 +533,7 @@ class QQChannel:
         if self.config.called and (mentioned or self._named(text, qq_id, card)):
             called = "at" if mentioned else "name"
         elif not mentioned:
-            self._remember(group, qq_id, card, text)
+            self._remember(group, qq_id, card, text, str(event.get("message_id") or ""))
             await self._interject(group, qq_id, card)
             return
         await self._accept(group, qq_id, event, text, pictures, private=False, called=called)
@@ -689,7 +595,9 @@ class QQChannel:
             self.log(f"qq: 拿不到收藏表情（{type(exc).__name__}: {exc}）")
             return []
 
-    def _remember(self, group: str, qq_id: str, card: str, text: str) -> None:
+    def _remember(
+        self, group: str, qq_id: str, card: str, text: str, message_id: str = ""
+    ) -> None:
         """One line of the room, kept so she can join a conversation she was not called into.
 
         `qq_id` is in here because the line she answers is not always the newest one: if the
@@ -700,12 +608,30 @@ class QQChannel:
             return
         lines = self._heard.setdefault(group, deque(maxlen=max(2, self.config.ambient_heard)))
         row = {"qq": qq_id, "card": card, "text": text}
+        if message_id:
+            # 这条消息的号，留给插话用：她接这一句时把它当引用发回去（QQ 引用段只带 id）。
+            row["id"] = message_id
         marks = self._marks(qq_id, card)
         if marks:
             # 只给「读给人看的那一处」用。`card` 保持干净：它会被交给 `_turn`，再写进
             # `qq_identities.group_card`——标签混进去就是把备注写成了名字。
             row["marks"] = marks
         lines.append(row)
+        self._note_topic(group, text)
+
+    def _note_topic(self, room: str, text: str) -> None:
+        """这个房间的这句话提到了哪个主题，记一次。
+
+        入站和出站都数：它衡量的是「这个房间最近在聊什么」，不是「她说了什么」——别人
+        在回复里提到「关东煮」，这个房间就是热的。
+
+        只数群。温度唯一的用途是「她自己起一句」时挑主题（`channels/topics.py`），
+        私聊没有这条路；而且**回复别人的话完全不受它影响**——接谁、接哪句，仍然是
+        「那句有没有话接」说了算。
+        """
+        if not self.config.topics or room not in self.config.groups:
+            return
+        self.topic_heat.note(text)
 
     def _keep_quote(self, message_id: str, text: str) -> None:
         """这条说过什么，留给之后有人「引用」它时用——引用段里只有 id。"""
@@ -769,6 +695,7 @@ class QQChannel:
                 "self": True,
             }
         )
+        self._note_topic(group, said)
 
     async def _interject(self, group: str, qq_id: str, card: str) -> None:
         """Decide whether to say something nobody asked for, and about what.
@@ -880,7 +807,9 @@ class QQChannel:
             str(target.get("qq") or qq_id),
             str(target.get("card") or card),
             OWN_NUDGE if own else said,
-            "",
+            # 接别人的话：带上那句的 id，让这一条以「引用」发出去——群里看得出来她在回谁，
+            # 而不是一句凭空冒出来的话。自己想说点什么（own）不算搭话，就不引用。
+            "" if own else str(target.get("id") or ""),
             [],
             ambient=True,
             heard=heard,
@@ -947,73 +876,17 @@ class QQChannel:
         hour = _local_time(self._clock(), self.app.settings.timezone).strftime("%Y%m%d%H")
         return f"image:{hour}"
 
-    # ---- when she is asleep
+    # ---- when she is asleep — 实现在 channels/rest.py，下面是转发壳
 
     @property
     def sleeping(self) -> bool:
-        """这一套作息对她生不生效。
-
-        两处都能关：`.env` 的 `QQ_SLEEP=0`（整个部署都不睡），或她自己那份
-        `voice/night.toml` 写 `enabled = false`（这个人没有作息）。任一一处关掉，
-        `resting()` 一律回答 False——不掷骰子、不记睡眠账本、深夜那几条语气也不出现。
-
-        它不是「今晚破例」，是「这个人没有作息」：机器人号、永远在线的设定，或者只是
-        先跑起来看别的。想只挪钟点（九点睡改成十一点睡）不要动它，去改 `night.toml`。
-        """
-        if not self.config.sleep:
-            return False
-        return self._night.enabled != 0
+        return self.rest.sleeping
 
     def resting(self, now: datetime | None = None) -> bool:
-        """Whether this is an hour she would not be awake for.
-
-        One sleep, not one rule: it starts when she went to bed and ends at nine the next
-        morning. **What is on tomorrow** decides when it started — 23:00 when the next day is
-        a workday, or 23:00 plus the hours she rolled when it is not (see `MAX_LATE_HOURS`).
-
-        The reason it is written this way instead of 「现在是不是在 23–9 之间」: a sleep that
-        crosses midnight belongs to the evening it started. The old check looked at
-        *today's* date, so on a Friday she went to bed at 23:00, the calendar turned into
-        Saturday (a day off), and she was awake again at 00:00 — one hour of sleep in the
-        middle of a night. Attributing the sleep to the evening fixes that without a special
-        case: 凌晨 0:30 属于昨晚那一觉，而昨晚要不要早睡，昨晚已经决定了。
-
-        Only answers one question — 「主动开口要不要闭嘴」。有人叫她就照回，只是语气不一样
-        （见 `_night_note`）：一条 @ 在凌晨被吞掉，比被吵醒更像坏掉。
-
-        作息关着的时候恒为 False（见 `sleeping`）：那时候这个问题不存在，问了也是假的。
-        """
-        if not self.sleeping:
-            return False
-        local = _local_time(now or self._clock(), self.app.settings.timezone)
-        sleep_h, wake_h = self._rest_hours()
-        # 9 点前还属于昨晚那一觉；9 点之后这一觉属于今天。
-        evening = local.date() if local.hour >= wake_h else local.date() - timedelta(days=1)
-        start = self._sleep_at(evening)
-        wake = datetime.combine(
-            evening + timedelta(days=1), time(wake_h, 0), tzinfo=start.tzinfo
-        )
-        return start <= local < wake
-
-    def _rest_hours(self) -> tuple[int, int]:
-        """(几点上床, 几点醒)。
-
-        默认是通道那两条常量（23 / 9）；角色的 `night.toml` 写了 `work` / `wake` 就用它。
-        这就是「十岁的她九点睡」和「二十岁的她二十三点睡」共用同一套机制的入口。"""
-        rule = self._night
-        # -1 = 没写。不能用 `or`：0 点是午夜上床，会被当成「没写」而回退到 23 点。
-        sleep_h = rule.work if rule.work >= 0 else REST_HOURS[0]
-        wake_h = rule.wake if rule.wake >= 0 else REST_HOURS[1]
-        return sleep_h, wake_h
-
-    def _late_max(self) -> int:
-        """最多再熬几小时。角色没写（late < 0）就走 `MAX_LATE_HOURS`。"""
-        late = self._night.late
-        return late if late >= 0 else MAX_LATE_HOURS
+        return self.rest.resting(now)
 
     def _night_cap(self) -> int:
-        """被吵醒后最多聊几轮。角色没写就走 `NIGHT_CAP`。"""
-        return self._night.cap or NIGHT_CAP
+        return self.rest._night_cap()
 
     @property
     def derived(self) -> str:
@@ -1025,97 +898,16 @@ class QQChannel:
         """
         return str(getattr(self._character(), "derived_from", "") or "")
 
-    def _night_text(self, key: str) -> str:
-        """角色 `night.toml` 写了的就用它，否则回退到通道默认。
+    # ---- 今晚几点睡 — 实现在 channels/rest.py，_rest_hours/_late_max/_late_hours 留转发壳
 
-        `key` in (note, turn, ending, more, far, trust, close)."""
-        own = getattr(self._night, key, "") or ""
-        return own or {
-            "note": NIGHT_NOTE, "turn": NIGHT_TURN, "ending": NIGHT_ENDING,
-            "more": NIGHT_MORE, "far": NIGHT_FAR, "trust": NIGHT_TRUST,
-            "close": NIGHT_CLOSE,
-        }[key]
+    def _rest_hours(self) -> tuple[int, int]:
+        return self.rest._rest_hours()
 
-    # ---- 今晚几点睡
-
-    def _zone(self) -> Any:
-        return _zone(self.app.settings.timezone)
-
-    def _off(self, day: date) -> bool:
-        """这一天算不算休息日：`.env` 的两个覆盖优先，然后是祝日，最后是周末。"""
-        if day.isoformat() in self.config.workdays:
-            return False
-        if day.isoformat() in self.config.holidays:
-            return True
-        return self.calendar.is_off(day)
-
-    def _bed(self, evening: date, hour: int, wake_h: int) -> datetime:
-        """把「N 点上床」落到具体时刻：比醒来还早的钟点，是**这一觉的第二天**。
-
-        23:00 上床，钟面落在今晚；01:00 上床，钟面落在今晚这一觉的后半截，也就是明天。
-        不这么分的话，`work = 1` 会被读成「**当天** 01:00 上床」：正午十二点去问，
-        她从今天凌晨一点睡到明天早上七点，一整天都在那一觉里。
-        """
-        start = datetime.combine(evening, time(hour, 0), tzinfo=self._zone())
-        if hour < wake_h:
-            start += timedelta(days=1)
-        return start
-
-    def _sleep_at(self, evening: date) -> datetime:
-        """那天晚上她几点上床：第二天的日历说了算。
-
-        明天要早起（工作日）→ `work` 那个钟点睡；明天没有安排（周末、祝日、调休放假）→ 掷一次
-        骰子，在 `off` 之上再熬 0–`_late_max` 小时。问的是 `evening + 1 day`，不是 `evening`：
-        「今晚能不能熬」取决于明天要不要上班，而不是今天上没上过班——周五晚上一样是熬夜的
-        晚上，周日晚上不是。
-        """
-        sleep_h, wake_h = self._rest_hours()
-        bed_hour = sleep_h
-        if self._off(evening + timedelta(days=1)):
-            off = self._night.off if self._night.off >= 0 else sleep_h
-            if off != sleep_h:
-                bed_hour = off
-            return self._bed(evening, bed_hour, wake_h) + timedelta(
-                hours=self._late_hours(evening)
-            )
-        return self._bed(evening, bed_hour, wake_h)
+    def _late_max(self) -> int:
+        return self.rest._late_max()
 
     def _late_hours(self, evening: date) -> int:
-        """她今晚熬几个小时：掷一次，**存进 `qq_flags`**，这一夜都用这个数。
-
-        不存的话，`resting()` 每轮都会掷一次骰子：同一个人 0:30 叫她是醒的、0:40 再叫
-        就睡了，比不随机更像坏掉。键按「上床那天」记，并且**带上角色**（`sleep:<id>:<日期>`）：
-        两个角色同住一台机器，不该共用同一个骰子。
-        """
-        key = f"sleep:{self.config.character}:{evening.isoformat()}"
-        memo = self.__dict__.setdefault("_sleep_memo", {})
-        if key in memo:
-            return memo[key]
-        stored = self._flag(key)
-        if stored is not None:
-            try:
-                hours = max(0, min(self._late_max(), int(stored)))
-                memo[key] = hours
-                return hours
-            except (TypeError, ValueError):
-                pass
-        try:
-            hours = self._rng.randint(0, self._late_max())
-        except Exception:  # 一个不认识的随机源不该把作息连同消息处理一起弄坏
-            hours = 0
-        memo[key] = hours
-        self._flag_set(key, str(hours))
-        tomorrow = (evening + timedelta(days=1)).isoformat()
-        sleep_h, _ = self._rest_hours()
-        off_h = self._night.off if self._night.off >= 0 else sleep_h
-        clock = (off_h + hours) % 24
-        when = f"{clock:02d}:00" + ("（次日）" if hours else "")
-        self.log(
-            f"qq: 明天 {tomorrow} 不上班"
-            f"（{self.calendar.name(evening + timedelta(days=1)) or '休み'}），"
-            f"今晚熬 {hours} 小时，{when} 睡"
-        )
-        return hours
+        return self.rest._late_hours(evening)
 
     @property
     def config(self) -> Any:
@@ -1173,149 +965,26 @@ class QQChannel:
         self.flags.set(key, value)
 
     def _night_note(self, value: float, turn: int = 0, ends: int = 0) -> str:
-        """The line that goes into the prompt when a reply has just woken her up.
-
-        `turn` / `ends` are this sleep's budget: the model is told which round this is and
-        which one has to be the last, because 「她会不会自己结束」 is not something a
-        character can decide consistently across six turns without being told.
-        """
-        when = _local_time(self._clock(), self.app.settings.timezone)
-        band = tier_of(value)
-        how = self._night.how(band) or self._night_text(
-            "close" if band in ("close", "intimate") else "trust" if band == "trust" else "far"
-        )
-        template = self._night_text("note")
-        text = _safe_format(template, when=f"{when:%H:%M}", how=how)
-        if turn and ends:
-            step = "ending" if turn >= ends else "more"
-            text += "\n" + _safe_format(
-                self._night_text("turn"),
-                turn=turn, ends=ends, how=self._night_text(step),
-            )
-        return text
-
-    def _rest_window(self, local: datetime) -> tuple[str, datetime]:
-        """(哪一觉, 几点醒). 用「醒来的那天」当编号：一夜之间只认这一觉。"""
-        sleep_h, wake_h = self._rest_hours()
-        if local.hour >= sleep_h:
-            wake = (local + timedelta(days=1)).replace(
-                hour=wake_h, minute=0, second=0, microsecond=0
-            )
-        else:
-            wake = local.replace(hour=wake_h, minute=0, second=0, microsecond=0)
-        return wake.strftime("%Y-%m-%d"), wake
-
-    def _rest_state(self, key: str) -> dict[str, Any]:
-        try:
-            rows = self.app.store.query("SELECT value FROM qq_flags WHERE key = ?", (key,))
-        except Exception:  # 没有那张表（channel 单独跑）也得能说话
-            return {}
-        if not rows:
-            return {}
-        try:
-            data = json.loads(rows[0]["value"] or "{}")
-        except (TypeError, ValueError):
-            return {}
-        return data if isinstance(data, dict) else {}
-
-    def _rest_save(self, key: str, state: dict[str, Any]) -> None:
-        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        try:
-            self.app.store.execute(
-                "INSERT INTO qq_flags (key, value, updated_at) VALUES (?, ?, ?)"
-                " ON CONFLICT(key) DO UPDATE SET value = excluded.value,"
-                " updated_at = excluded.updated_at",
-                (key, json.dumps(state, ensure_ascii=False), now),
-            )
-        except Exception as exc:  # 记不住就算了，不能因为记账把这一轮带走
-            self.log(f"qq: 今晚这几轮没记下来（{type(exc).__name__}: {exc}）")
+        return self.rest._night_note(value, turn, ends)
 
     def _night_visit(
         self, scope: str, qq_id: str, value: float, *, owner: bool = False
     ) -> tuple[bool, int, int]:
-        """这一次深夜的 @ 要不要开口，以及这是第几轮、第几轮结束。
+        return self.rest._night_visit(scope, qq_id, value, owner=owner)
 
-        三件事是同一个状态：`rest:<角色>:<scope>:<qq>` 一行 JSON
-        `{"w": 这一觉的编号, "t": 已经到第几轮, "n": 抽到的结束轮, "z": 已经睡了}`。
-        换一觉自动从头开始，不需要任何人清理。键里有角色，因为换一个角色就是换一个人——
-        成年那一版「今晚已经睡了」不该让幼年那一版在同一个夜里也闭嘴。
-
-        疏远（好感 <40）的人第一次 @ 不回：睡着了第一声当作没听见。连续再叫一次才睁眼，
-        而且结束轮最早也只能落在第二次——否则「第一次不回」和「第一轮就结束」互相矛盾。
-
-        制作人不受这个限制：他和别处一样有豁免（群里不占冷却、不占额度、留言排最前）。
-        半夜的私聊不该骰子一摇就断掉——他找得到她，她就一直回，只是语气是「被吵醒」那一档。
-        """
-        if owner:
-            return True, 0, 0
-        local = _local_time(self._clock(), self.app.settings.timezone)
-        window, _wake = self._rest_window(local)
-        key = f"rest:{self.config.character}:{scope}:{qq_id}"
-        state = self._rest_state(key)
-        if str(state.get("w")) != window:
-            cap = self._night_cap()
-            state = {
-                "w": window,
-                "t": 0,
-                "n": min(cap, 1 + int(self._rng.random() * cap)),
-            }
-        if state.get("z"):
-            return False, 0, 0  # 这一觉已经结束了，天亮前不再开口
-        ends = int(state.get("n") or 1)
-        distant = value < 40
-        if distant:
-            ends = max(ends, 2)
-        turn = int(state.get("t") or 0) + 1
-        state["t"], state["n"] = turn, ends
-        if distant and turn < 2:
-            self._rest_save(key, state)
-            return False, 0, 0
-        if turn >= ends:
-            state["z"] = True
-        self._rest_save(key, state)
-        return True, turn, ends
-
-    # ---- the day's quota
+    # ---- the day's quota — 计数与额度实现在 channels/ambient.py，下面是转发壳
 
     def _ambient_used(self, group: str) -> int:
-        """How many times she has joined **this room** unasked today.
-
-        Per room, not per bot: 一个安静的群不该被一个热闹的群花掉额度。十个群各十次，
-        听起来多，但每个群里的「十次」仍然是一天，不是一个小时。
-        """
-        rows = self.app.store.query(
-            "SELECT value FROM qq_flags WHERE key = ?", (self._ambient_key(group),)
-        )
-        try:
-            return int(rows[0]["value"]) if rows else 0
-        except (TypeError, ValueError):
-            return 0
+        return self.ambient._ambient_used(group)
 
     def _ambient_used_all(self) -> dict[str, int]:
-        """Each room's count today, for the settings page."""
-        prefix = self._ambient_prefix()
-        rows = self.app.store.query(
-            "SELECT key, value FROM qq_flags WHERE key LIKE ?", (prefix + "%",)
-        )
-        out: dict[str, int] = {}
-        for row in rows:
-            try:
-                out[str(row["key"])[len(prefix):]] = int(row["value"])
-            except (TypeError, ValueError):
-                out[str(row["key"])[len(prefix):]] = 0
-        return out
+        return self.ambient._ambient_used_all()
 
     def _ambient_left(self, group: str) -> int:
-        limit = int(self.config.ambient_daily)
-        return 10**9 if limit <= 0 else max(0, limit - self._ambient_used(group))
+        return self.ambient._ambient_left(group)
 
     def _spend_ambient(self, group: str) -> None:
-        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        self.app.store.execute(
-            "INSERT INTO qq_flags (key, value, updated_at) VALUES (?, ?, ?)"
-            " ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-            (self._ambient_key(group), str(self._ambient_used(group) + 1), now),
-        )
+        self.ambient._spend_ambient(group)
 
     def _ambient_prefix(self) -> str:
         """`ambient:<local day>:` — the day resets at midnight, the group follows it.
@@ -1329,71 +998,7 @@ class QQChannel:
         return self._ambient_prefix() + str(group)
 
     async def speak_up(self, group: str, *, force: bool = False) -> bool:
-        """One thought into a room that has gone quiet. Returns whether she said anything.
-
-        Called from the once-a-minute tick, so every guard lives here: the room has to have
-        been silent for `QQ_AMBIENT_IDLE` minutes, she has to have been silent for twice that,
-        and then it is still only `IDLE_COIN`. A room where she reliably fills every pause is
-        worse than a room where she never does — this is the feature most likely to make
-        people mute her, so it errs towards saying nothing.
-
-        `force` is the producer's test hook (see `QQService.ping`): it skips the *when* — the
-        silence, the gap, the coin — and nothing else. Whether she may speak here at all is a
-        setting, and a manual trigger must not pretend the setting is on.
-        """
-        if not self.config.ambient:
-            return False
-        if not force and self.config.ambient_idle <= 0:
-            return False
-        if group not in self.config.groups:
-            return False
-        # The same ten, counted in the same place. A room that has gone quiet is one way to
-        # spend an interjection, not a second budget — otherwise 「一天十次」 quietly became
-        # twenty on the days she was also filling silences.
-        if not force and self._ambient_left(group) <= 0:
-            return False
-        voice = self._last_voice.get(group)
-        if voice is None:
-            # Nobody has spoken here since the process started. On its own that means she has
-            # nothing to sit in; forced, she can still think out loud — but she needs an
-            # identity to think as, and the only one that is certainly allowed is his.
-            if not force or not self.config.owners:
-                return False
-            voice = (self.config.owners[0], "")
-        qq_id, card = voice
-        if self.identities.muted(qq_id):
-            return False
-        now = asyncio.get_running_loop().time()
-        if not force:
-            silence = float(self.config.ambient_idle) * 60
-            seen = self._last_seen.get(group)
-            if seen is None or now - seen < silence:
-                return False
-            if now - self._last_spoke.get(group, -1e9) < silence * 2:
-                return False
-            if self._rng.random() >= IDLE_COIN:
-                return False
-            self._spend_ambient(group)
-        self._last_ambient[group] = now
-        await self._turn(
-            group,
-            qq_id,
-            card,
-            IDLE_NUDGE,
-            "",
-            [],
-            ambient=True,
-            heard=[],
-            own=True,
-        )
-        if force:
-            self.log("qq: （手动测试）在群里自己开口了一句")
-        else:
-            self.log(
-                f"qq: 群里安静了 {int(float(self.config.ambient_idle))} 分钟，她自己开口了一句"
-                f"（这群今天的第 {self._ambient_used(group)} 次）"
-            )
-        return True
+        return await self.ambient.speak_up(group, force=force)
 
     async def _on_private(self, event: dict[str, Any]) -> None:
         qq_id = str(event.get("user_id") or "")
@@ -1579,7 +1184,7 @@ class QQChannel:
 
         No quota either way: the daily count is for things nobody asked her to do.
         """
-        self._remember(room, qq_id, card, text)
+        self._remember(room, qq_id, card, text, message_id)
         lines = list(self._heard.get(room) or [])
         if kind == "at":
             speak, why = True, ""
@@ -1917,6 +1522,9 @@ class QQChannel:
         hear about — it only showed up for some replies, and the log said the turn succeeded.
         """
         first = True
+        # 这一轮用不用嗓子。只在她自己开口时掷骰子：主动搭话是「凑过来说话」，语音正好；
+        # 回答别人时对面在等一个答案，先合成再说出来只是慢。一轮最多一条——多了就是语音刷屏。
+        voice_left = bool(ambient) and self._voice_maybe()
         # 对方在要表情吗？这是通道自己判的，不是让模型去写一个它不被允许写的记号。
         wanted = wants_sticker(text) and not ambient
         self.turns += 1
@@ -1975,6 +1583,13 @@ class QQChannel:
                     elif isinstance(event, SegmentComplete):
                         piece = buffers.pop(event.segment, "").strip()
                         if piece:
+                            spoken = spare.pop(event.segment, "").strip()
+                            if voice_left and spoken and await self._speak_instead(
+                                room, spoken, piece, private
+                            ):
+                                voice_left = False
+                                first = False
+                                continue
                             first = await self._emit(
                                 room, qq_id, piece, message_id, first, private, ambient
                             )
@@ -1982,6 +1597,13 @@ class QQChannel:
                         for index in sorted(buffers):
                             piece = buffers[index].strip()
                             if piece:
+                                spoken = spare.pop(index, "").strip()
+                                if voice_left and spoken and await self._speak_instead(
+                                    room, spoken, piece, private
+                                ):
+                                    voice_left = False
+                                    first = False
+                                    continue
                                 first = await self._emit(
                                     room, qq_id, piece, message_id, first, private, ambient
                                 )
@@ -2081,8 +1703,9 @@ class QQChannel:
         ambient: bool = False,
     ) -> bool:
         """Send one segment. Returns whether the *next* one is still the first: only the
-        opening message carries the @ and the quote — and an interjection carries neither,
-        because nobody asked her."""
+        opening message carries the @ and the quote. An interjection does not @ anybody —
+        nobody asked her — but it does quote the line it answers, so 「接着某一句说」 reads
+        as a reply rather than as an utterance out of nowhere."""
         address = not private and not ambient
         piece, sticker = split_mark(piece)
         # 「」/『』 包住的整句：人设文件用引号标例句，模型偶尔把引号一起写进台词。
@@ -2093,7 +1716,9 @@ class QQChannel:
                 piece,
                 private=private,
                 mention=qq_id if first and address else "",
-                reply_to=message_id if first and message_id and address else "",
+                # 引用看的是「有没有在回某一条」，不是「有没有人问她」：群里接别人的话
+                # （ambient）也要引用，@ 才只给被点名的那一次。私聊不引用。
+                reply_to=message_id if first and message_id and not private else "",
             )
             if not private:
                 # 她说出去的话也是这个房间的一部分。记在这里而不是记在 `_turn` 里：一段
@@ -2109,6 +1734,81 @@ class QQChannel:
         if not piece:
             return first
         return False
+
+    async def _speak_instead(
+        self, room: str, said: str, subtitle: str, private: bool
+    ) -> bool:
+        """念日语、发一条语音，代替这一段的中文字。成了返回 True。
+
+        念的是 `<ja>`：那才是她真正的台词，`<zh>` 只是给人看的字幕。群里收到的是一条没有
+        字幕的语音条——所以这里只在她自己开口时用（`ambient_voice_p`），接别人的话时不用。
+
+        失败一律返回 False，不抛：嗓子出问题不该让一轮回复整个消失。合成丢在线程里跑——
+        `Voice.speak` 是同步 urllib，Fish Audio 慢的时候能把事件循环卡住好几秒，整个通道
+        跟着哑掉。
+        """
+        voice = getattr(self.app, "voice", None)
+        if voice is None or not getattr(voice, "ready", False):
+            return False
+        me = self._character()
+        voice_id = str(getattr(me, "voice_id", "") or "").strip()
+        if not voice_id:
+            return False
+        line = cue_file.spoken_by(
+            cue_file.voiced(said), str(getattr(voice, "model", "") or "")
+        ).strip()[:VOICE_CHARS]
+        if not line:
+            return False
+        # 哪一副嗓子说这一句。没有 `voices.toml` 的角色直接是默认音色——不比对、不记日志。
+        line_voice = self._voice_for(line, voice_id)
+        try:
+            audio = await asyncio.to_thread(voice.speak, line, line_voice)
+        except Exception as exc:
+            self.log(f"qq: 语音没合成出来（{type(exc).__name__}: {exc}），改成发文字")
+            return False
+        if line_voice != voice_id:
+            self.log(f"qq: 这一句换了副嗓子（{_clip(subtitle)}）")
+        if not audio:
+            return False
+        data = "base64://" + base64.b64encode(audio).decode("ascii")
+        if not await self.outbox.send_record(room, data, private=private):
+            return False
+        if not private:
+            # 群里看到的是语音，她记得的仍然是那句话——记忆、夹子、安静计时都照旧记文字。
+            self._remember_self(room, subtitle)
+            self._note_tease(room, subtitle)
+            self._last_spoke[room] = asyncio.get_running_loop().time()
+        self.log(f"qq: 用语音说了一句（{_clip(subtitle)}）")
+        return True
+
+    def _voice_for(self, said: str, default: str) -> str:
+        """这一句用她哪副嗓子。没有 `voices.toml` 的角色原样返回默认 id。
+
+        只比对记号，不问模型：这句话已经写出来了，她用了哪个记号就是哪副嗓子在说话。
+        问判官只会多一次请求，而且判官看不见这一句——它读的是对方的话。
+        """
+        host = getattr(self.app, "host", None)
+        plugin = host.plugin("voicelines") if host is not None else None
+        if plugin is None:
+            return default
+        try:
+            return str(plugin.voice_id(said, default) or default)
+        except Exception:  # 包写坏了：退回默认音色，语音照发
+            return default
+
+    def _voice_maybe(self) -> bool:
+        """这一次开口用不用嗓子。
+
+        先问「有没有嗓子」再掷骰子：没有 key 的部署不该每轮白掷一次；`QQ_VOICE` 是总开关
+        （默认关，和图片、表情一个待遇），`ambient_voice_p` 才决定比例。
+        """
+        if not self.config.voice:
+            return False
+        voice = getattr(self.app, "voice", None)
+        if voice is None or not getattr(voice, "ready", False):
+            return False
+        p = float(self.config.ambient_voice_p or 0.0)
+        return p > 0 and self._rng.random() < p
 
     # ---- 夹子的计数（`TEASE_WINDOW`）
 
@@ -2163,43 +1863,10 @@ class QQChannel:
         return Section(Slot.TURN, TEASE_NOTE.format(body=body), order=6, title="qq:tease")
 
     def _sticker_row(self) -> dict[str, Any] | None:
-        """Which sticker she would send.
-
-        Her own collection first — those are the ones somebody chose to keep — and the room's
-        pile only when the collection is empty. Drawing from both at once was the bug behind
-        「收藏的表情叫不出来」: fourteen out of a hundred and eighty-four is a 7% draw, which
-        reads as "never" over any number of evenings.
-        """
-        if self.pack is None or not self.config.stickers:
-            return None
-        return self.pack.pick(source="fav") or self.pack.pick()
+        return self.faces._sticker_row()
 
     async def _maybe_face(self, group: str, heard: list[dict[str, str]]) -> bool:
-        """一句让人无语的话，一张表情就够了——这张不用先问「她想说什么」。
-
-        三道闸，便宜的先过：这张表情标了没有（没标就等于没这个功能）、硬币
-        （`QQ_STICKER_FACE_P`）、十分钟的节流；都过了才花一次模型调用问「刚才有没有难绷的」。
-        问一次的钱换一张表情，比每条群消息都问便宜得多；反过来，先问再掷骰子，
-        等于每条消息都要付一次钱才决定不说。
-        """
-        tag = (self.config.sticker_face or "").strip()
-        if not tag or self.pack is None or not self.config.stickers:
-            return False
-        if self._rng.random() >= float(self.config.sticker_face_p):
-            return False
-        now = asyncio.get_running_loop().time()
-        if now - self._marked.get(group, -1e9) < STICKER_EVERY:
-            return False
-        row = self.pack.pick(tag)
-        if row is None:
-            return False
-        if not await self._cringe(heard):
-            return False
-        if not await self.outbox.send_image(group, self.pack.data_url(row)):
-            return False
-        self._marked[group] = now
-        self.log(f"qq: 发了一张「{tag}」（群里刚才那几句）")
-        return True
+        return await self.faces._maybe_face(group, heard)
 
     async def _cringe(self, heard: list[dict[str, str]]) -> bool:
         """她会不会「说不出话」。模型答不上来就是不会——表情发出去就收不回来。"""
@@ -2228,18 +1895,7 @@ class QQChannel:
         return bool(answer.get("face"))
 
     async def _marked_sticker(self, room: str, *, private: bool = False) -> bool:
-        """The one she asked for with `[贴纸]`, throttled per room."""
-        now = asyncio.get_running_loop().time()
-        if now - self._marked.get(room, -1e9) < STICKER_EVERY:
-            return False
-        row = self._sticker_row()
-        if row is None:
-            return False
-        self._marked[room] = now
-        sent = await self.outbox.send_image(room, self.pack.data_url(row), private=private)
-        if sent:
-            self.log(f"qq: 发了一张表情（{row.get('tag') or '收藏'}）")
-        return sent
+        return await self.faces._marked_sticker(room, private=private)
 
     def _reply(self, key: str, default: str) -> str:
         """One stock line, from `<id>-stage.toml` `[replies]` when the file has one.
@@ -2397,343 +2053,27 @@ class QQChannel:
         )
         return fallback
 
+    # ---- love — 实现在 channels/love.py，下面是转发壳
+
     def love_ready(self, qq_id: str) -> bool:
-        """Is he in a position to say it? **This no longer writes anything.**
-
-        It used to be `refresh_love`, the switch that made them a couple the moment two bars
-        were passed. Now it only answers 「现在能不能开口」: the bars come from her `PLove`
-        level (`channels/romance.py`), and whether it becomes a relationship is decided by
-        `_confess()` — a scene with a verdict, not a threshold crossing.
-
-        Already together, or already waiting for his answer, counts as 「不用再问了」.
-        """
-        if self.config.owner_love <= 0 or qq_id not in self.config.owners:
-            return False
-        if self.identities.relation(qq_id) in ("loving", "offered"):
-            return True
-        character = self._character()
-        if character is None:
-            return False
-        user_id = self.identities.resolve(qq_id, card="", role="owner")
-        ok, _ = romance.can_ask(
-            character,
-            self._affinity(user_id),
-            self.identities.turns(qq_id),
-            unknown_is_adult=self.config.unknown_age_adult,
-        )
-        return ok
+        return self.love.love_ready(qq_id)
 
     refresh_love = love_ready
-    """The old name, kept for callers that predate the scene. Same answer, no side effect."""
 
     async def confess(self, qq_id: str, *, card: str = "") -> dict[str, Any]:
-        """He says it. This is the only way into `loving`.
-
-        `love_ready` only answers 「够不够格开口」; the state changes here, once, with a
-        verdict. Everything is written down — including a failure — because the cooldown and
-        the three-attempt limit are computed from what happened, not from what a memory says.
-        """
-        character = self._character()
-        if character is None:
-            return {"ok": False, "why": "no_character", "said": ""}
-        if self.config.owner_love <= 0:
-            # 同一个总开关：`QQ_OWNER_LOVE=0` 表示这个部署不要恋爱这条线，告白也该一起关掉，
-            # 否则「说了也没反应」比「没有这个功能」更难解释。
-            return {"ok": False, "why": "off", "said": ""}
-        character_id = character.id
-        now = self._clock()
-
-        relation = self._relation(qq_id)
-        if relation == "loving":
-            return {"ok": False, "why": "already", "said": CONFESS_NO["already"]}
-        if relation == "offered":
-            return {"ok": False, "why": "waiting", "said": CONFESS_NO["waiting"]}
-        if self.identities.asks_by_him(qq_id, character_id) >= romance.MAX_ASKS:
-            return {"ok": False, "why": "maxed", "said": CONFESS_NO["maxed"]}
-        if self._refused_recently(qq_id, character_id, now):
-            return {"ok": False, "why": "cooldown", "said": CONFESS_NO["cooldown"]}
-
-        user_id = self.identities.resolve(qq_id, card=card, role="owner")
-        affinity = self._affinity(user_id)
-        turns = self.identities.turns(qq_id)
-        standing = self.app.affinity.read(user_id, character_id, surface=DM_SURFACE)
-        sulking = bool(getattr(standing, "sulk", False))
-        hurt = self._hurt_today(qq_id, now)
-
-        outcome, value, reason = romance.verdict(
-            character,
-            affinity,
-            turns,
-            sulking=sulking,
-            recently_hurt=hurt,
-            unknown_is_adult=self.config.unknown_age_adult,
-        )
-        if outcome == "maybe":
-            # 灰区：分数越高越可能答应。这里**不叫模型**——「/告白」是一个动作，不是一句话，
-            # 没有「他这次说得怎么样」可以判断；拿分数掷骰比让模型凭空猜更诚实，也能测。
-            bars = romance.thresholds(character)
-            low, high = float(bars["maybe"]), float(bars["accept"])
-            chance = 0.5 if high <= low else (value - low) / (high - low)
-            outcome = "accept" if self._rng.random() < max(0.0, min(chance, 1.0)) else "refuse"
-            reason = reason if outcome == "refuse" else ""
-
-        if outcome == "accept":
-            self.identities.set_relation(qq_id, "loving")
-            self.app.affinity.change(
-                user_id, character_id, romance.GAIN_ACCEPTED, surface=DM_SURFACE
-            )
-            said = CONFESS_OK
-        elif outcome == "minor":
-            # 初中及以下：天花板是暧昧。她听到了，答案一辈子不会变。
-            self.identities.set_relation(qq_id, "crush")
-            said = CONFESS_NO["minor"]
-        elif outcome == "no_way":
-            # PLove=0：连暧昧都没有，所以状态不动（本来就是 none）。
-            said = CONFESS_NO["no_way"]
-        else:
-            self.identities.set_relation(qq_id, "crush")
-            self.app.affinity.change(
-                user_id, character_id, romance.LOSS_REFUSED, surface=DM_SURFACE
-            )
-            said = CONFESS_NO.get(reason) or CONFESS_NO["not_close"]
-
-        self.identities.record_confession(
-            qq_id,
-            character_id,
-            by="him",
-            at=now.isoformat(timespec="seconds"),
-            outcome=outcome,
-            reason=reason,
-            affinity=affinity,
-            turns=turns,
-            plove=romance.level(character),
-            heavy=romance.heaviness(character),
-            score=value,
-            adult=romance.grown(character, unknown_is_adult=self.config.unknown_age_adult),
-        )
-        self.log(
-            f"qq: {self.owner_name}告白了（{outcome}"
-            + (f" / {reason}" if reason else "")
-            + f"，好感 {affinity:.0f}，说过 {turns} 次，score {value:.2f}）"
-        )
-        return {
-            "ok": outcome == "accept",
-            "why": outcome,
-            "reason": reason,
-            "relation": self.identities.relation(qq_id),
-            "score": round(value, 3),
-            "said": said,
-        }
+        return await self.love.confess(qq_id, card=card)
 
     async def she_speaks(self, qq_id: str) -> bool:
-        """她自己开口。**一生一次**，说完就进 `offered`。
-
-        走 `_turn` 而不是发一句固定文本：这是她最重要的一句话，得是她说出来的，不是模板。
-        状态在 turn **之后**才写 —— turn 里读到 `none`，提示词才不会提前进入「说过了在等」。
-        """
-        if qq_id not in self.config.owners:
-            return False
-        if self._relation(qq_id) != "none":
-            return False
-        if not self.config.may_direct(qq_id):
-            return False
-        now = self._clock()
-        await self._turn(qq_id, qq_id, "", SHE_OFFER_NUDGE, "", [], private=True)
-        self.identities.set_relation(qq_id, "offered")
-        self.identities.set_offered(qq_id, now.isoformat(timespec="seconds"))
-        character = self._character()
-        self.identities.record_confession(
-            qq_id,
-            character.id if character is not None else "",
-            by="her",
-            at=now.isoformat(timespec="seconds"),
-            outcome="offered",
-            affinity=self._affinity(self.identities.resolve(qq_id, card="", role="owner")),
-            turns=self.identities.turns(qq_id),
-            plove=romance.level(character) if character is not None else 0,
-            heavy=romance.heaviness(character) if character is not None else 0,
-        )
-        self.log(f"qq: {self.owner_name}自己开口了——她说了，现在等他的答复")
-        return True
+        return await self.love.she_speaks(qq_id)
 
     def _answer_offer(self, qq_id: str, text: str) -> str:
-        """他答了。`accept` / `refuse` / `dodge`（继续等）。
-
-        岔开单独算一档：她不催、不追问，但会数——三次之后按拒绝处理。计数放内存里，
-        重启就清零：这条只影响「一口气岔开三次」这种当场行为，不是跨天的事实。
-        """
-        choice = romance.answer(text)
-        if choice == "dodge":
-            count = self._dodges.get(qq_id, 0) + 1
-            self._dodges[qq_id] = count
-            if count < romance.MAX_DODGES:
-                self.log(f"qq: 她在等答复，他岔开了（第 {count} 次，不计）")
-                return "dodge"
-        self._dodges.pop(qq_id, None)
-
-        character = self._character()
-        character_id = character.id if character is not None else ""
-        now = self._clock()
-        user_id = self.identities.resolve(qq_id, card="", role="owner")
-        if choice == "yes":
-            outcome, said = "accept", "她答应的那句话，他给了答复"
-            self.identities.set_relation(qq_id, "loving")
-            self.app.affinity.change(
-                user_id, character_id, romance.GAIN_ACCEPTED, surface=DM_SURFACE
-            )
-        else:
-            outcome, said = "refuse", "她说出口了，他没答应"
-            self.identities.set_relation(qq_id, "crush")
-            self.app.affinity.change(
-                user_id, character_id, romance.LOSS_REFUSED, surface=DM_SURFACE
-            )
-        self.identities.set_offered(qq_id, None)
-        self.identities.record_confession(
-            qq_id,
-            character_id,
-            by="him",
-            at=now.isoformat(timespec="seconds"),
-            outcome=outcome,
-            reason="",
-            affinity=self._affinity(user_id),
-            turns=self.identities.turns(qq_id),
-            plove=romance.level(character) if character is not None else 0,
-            heavy=romance.heaviness(character) if character is not None else 0,
-        )
-        self.log(f"qq: {said}（{outcome}）")
-        return outcome
-
-    def _refused_recently(self, qq_id: str, character_id: str, now: datetime) -> bool:
-        """冷却期内不再听第二遍。被拒、被判未成年、超时都算一次「说过了」。"""
-        when = self.identities.last_refusal_at(qq_id, character_id)
-        if not when:
-            return False
-        try:
-            then = datetime.fromisoformat(when)
-        except ValueError:
-            return False
-        if then.tzinfo is None:
-            then = then.replace(tzinfo=timezone.utc)
-        return now - then < timedelta(days=romance.COOLDOWN_DAYS)
-
-    def _hurt_today(self, qq_id: str, now: datetime) -> bool:
-        """今天被扣过分：一句冷淡的话会让「答应」变得不太可能，但不至于不可能。"""
-        try:
-            changed = self.app.affinity.changed_at(qq_id)
-        except Exception:
-            return False
-        if not changed:
-            return False
-        try:
-            when = datetime.fromisoformat(str(changed))
-        except ValueError:
-            return False
-        if when.tzinfo is None:
-            when = when.replace(tzinfo=timezone.utc)
-        return now - when < timedelta(days=1)
-
-    @staticmethod
-    def _still_hurting(at: Any, *, hours: float = HURT_HOLD_HOURS) -> bool:
-        """True when the number fell below the floor recently enough to leave it there."""
-        try:
-            then = datetime.fromisoformat(str(at))
-        except (TypeError, ValueError):
-            return False
-        if then.tzinfo is None:
-            then = then.replace(tzinfo=timezone.utc)
-        return datetime.now(timezone.utc) - then < timedelta(hours=hours)
+        return self.love._answer_offer(qq_id, text)
 
     def hold_affinity(self) -> int:
-        """Put the producer's affinity back up to the floor the deployment asked for.
-
-        The judge moves a number; it does not know that this one is meant to stay at the
-        top. Six turns of the same request — 「搬过来一起住」, asked again and again — read
-        to it as pushing her too hard, took him from 100 to 29, and from then on she
-        answered him as someone she was disappointed in. The floor is a product decision
-        applied *after* the judge, and it only ever raises the producers.
-
-        Once they are together the floor is a separate one, `QQ_OWNER_LOVE_FLOOR`, and it is
-        **off by default** (0). A relationship is not a number that stays at the top: the
-        producer should be able to make her genuinely unhappy, and `Affinity` turns a low
-        number plus one bad sentence into a sulk — which is only possible if the number is
-        allowed down there in the first place. Setting it back to 90 restores the old
-        behaviour for a deployment that wants a relationship that cannot be dented.
-
-        Before that, `QQ_OWNER_AFFINITY` still holds: he is not a stranger who has to earn it,
-        and the drops that hurt most (the repeated 「搬过来一起住」 that took him from 100 to 29)
-        were what the floor was written for. A fall below the line while they are together is
-        left alone anyway: the sulk is where 「她今晚不高兴」 lives now.
-
-        派生形态（`derived_from`）**不再豁免**：好感是按「她这个人」记的（`Affinity` 把
-        幼年/if 线记到本体名下），所以换形态不换那一行——豁免了，同一个人换个形态就等于
-        地板失效。她独有的东西（夹子、营业声线、剧情）才是按形态分开的，见
-        `plugins/packs.py` 的继承白名单。
-        """
-        plain = float(self.config.owner_affinity or 0.0)
-        warm = float(self.config.owner_love_floor or 0.0)
-        if (plain <= 0 and warm <= 0) or not self.config.owners:
-            return 0
-        fixed = 0
-        for qq_id in self.config.owners:
-            user_id = self.identities.resolve(qq_id, card="", role="owner")
-            if not user_id:
-                continue
-            try:
-                # The floor is the private chat's: the group's number is hers to move.
-                value = self._affinity(user_id, DM_SURFACE)
-                changed = self.app.affinity.changed_at(
-                    user_id, self.config.character, surface=DM_SURFACE
-                )
-            except Exception:  # no affinity table: the plugin is off, nothing to hold
-                return fixed
-            loving = self._relation(qq_id) == "loving"
-            # A relationship has its own floor, and 0 means 「没有地板」 — it must not fall back
-            # to the pre-relationship one, or the number could never get low enough for the
-            # sulk rule to fire.
-            floor = warm if loving else plain
-            if floor <= 0 or value >= floor:
-                continue
-            if loving and changed is not None and self._still_hurting(changed):
-                continue
-            self.app.affinity.set_value(
-                user_id, self.config.character, floor, surface=DM_SURFACE
-            )
-            fixed += 1
-        if fixed:
-            self.log(f"qq: {self.owner_name}的好感度抬回下限（{fixed} 位）")
-        return fixed
+        return self.love.hold_affinity()
 
     async def love_ping(self, qq_id: str, *, force: bool = False) -> bool:
-        """One message he did not ask for, in the private chat only.
-
-        **不是恋爱功能。** 恋爱只决定这条消息说什么、用什么口气（同一轮的事实里
-        `affinity.loving` 已经写进去了）：在一起时那句是「忽然想他了」，没在一起时是
-        「今天的收录改时间了」「昨天怎么不回」。要不要先开口跟她是谁没关系——以前这里把
-        `loving` 当门槛，等于把「主动」和「恋爱」焊在一起：关系一没成立，她永远在等他先说。
-
-        不定时不定次：调用方睡一个随机间隔，所以既不规律也不可数——「不定时不定次」正是
-        她与一个定时任务的区别。`force` 只跳过时间那一层（页面上的「现在发一条」），
-        不跳过开关：私聊关着照样发不出去。
-
-        **私聊开关是它的总开关。** `may_direct` 里查的就是那一项（网页上那个「私聊」），
-        关着的时候这一条连模型都不会叫；`love_ping` 只在「私聊开着、但不想她主动」时按 0。
-        """
-        if not force and not self.config.love_ping:
-            return False
-        if qq_id not in self.config.owners:
-            return False
-        if self.identities.muted(qq_id):
-            return False
-        if not self.config.may_direct(qq_id):
-            return False
-        relation = self._relation(qq_id)
-        nudge = LOVE_NUDGE if relation == "loving" else PING_NUDGE
-        await self._turn(qq_id, qq_id, "", nudge, "", [], private=True)
-        self.log(
-            f"qq: {'（手动测试）先发了一条' if force else '想说话了，先发了一条'}"
-            f"（{relation or 'none'}）"
-        )
-        return True
+        return await self.love.love_ping(qq_id, force=force)
 
     def reload(self) -> dict[str, Any]:
         """The explicit version: re-read the rule files, the roster, the sheet — now."""

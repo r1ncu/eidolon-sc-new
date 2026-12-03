@@ -58,6 +58,20 @@ class TestWhatItSends(unittest.TestCase):
         client = OpenAICompat(base_url="http://x/v1", api_key="k", model="m", temperature=0.8)
         self.assertEqual(client.payload([ChatMessage("user", "u")])["temperature"], 0.8)
 
+    def test_penalties_are_sent_only_when_asked_for(self):
+        client = OpenAICompat(
+            base_url="http://x/v1", api_key="k", model="m",
+            frequency_penalty=0.3, presence_penalty=0.25,
+        )
+        payload = client.payload([ChatMessage("user", "u")])
+        self.assertEqual(payload["frequency_penalty"], 0.3)
+        self.assertEqual(payload["presence_penalty"], 0.25)
+        # 没设的时候不出现在请求里，模型那边就当没有——不能默认塞 0 改变行为。
+        plain = OpenAICompat(base_url="http://x/v1", api_key="k", model="m")
+        naked = plain.payload([ChatMessage("user", "u")])
+        self.assertNotIn("frequency_penalty", naked)
+        self.assertNotIn("presence_penalty", naked)
+
     def test_the_trailing_slash_of_a_base_url_does_not_double(self):
         client = OpenAICompat(base_url="http://x/v1/", api_key="k", model="m")
         self.assertEqual(client._base_url, "http://x/v1")

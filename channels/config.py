@@ -80,6 +80,15 @@ class QQConfig:
     ambient_heard: int = 8
     ambient_sticker_p: float = 0.3
     ambient_own_p: float = 0.35
+    ambient_voice_p: float = 0.0
+    """她自己开口时，把这一句改成一条**语音**（念日语原文）的比例。0 = 关。
+
+    只管「凑过来说话」：安静时插一句、想到什么说什么。回复别人不用——那时候对面在等一个
+    答案，先合成再说出来只是慢。
+
+    语音代替文字，不是加一条：群里收到的是一条语音，没有字幕（本来只有 `<ja>` 是她真正的
+    台词，`<zh>` 是给人看的）。需要 `FISH_AUDIO_API_KEY` 和角色配置里的 `voice_id`，缺哪个
+    —— 或者 Fish Audio 那天不通 —— 都安静地退回发文字，不让一轮回复因为嗓子出问题而消失。"""
     ambient_daily: int = 10
     """**每个群**一天最多主动插话几次（0 = 不限）。
 
@@ -90,6 +99,15 @@ class QQConfig:
     **按群算，不是所有群共用一份**：一个热闹的群不该把安静的群的额度吃掉。十个群各十次
     听起来多，但每个群的「十次」仍然是一天；真嫌吵就把 `QQ_AMBIENT` 关掉或调小这个数。"""
     ambient_idle: float = 0.0
+    topics: bool = True
+    """她自己起话题时按「话题温度」挑主题（`channels/topics.py`）。
+
+    只作用于**主动发起**——群里安静下来、她自己想说一句那一次。接别人的话、被人叫到，
+    主题是对方给的：她回谁由「那句有没有话接」决定，不由「她今天还没聊过什么」决定，
+    所以温度不碰这两条路。
+
+    池子和数值在她自己的 `packs/<id>/voice/topics.toml` 里；没有那份文件，这个开关等于
+    没开，主动开口退回原来那句「说今天具体的一件事」。`QQ_TOPICS=0` 也能关。"""
     called: bool = True
     """群里有人提到她时怎么办：@ 她、或者消息里叫了她的名字（名字表在 stage 文件的
     `names.mentions`）。开着的时候，她结合上下文自己判断要不要回——不回也是回答的一种。
@@ -251,9 +269,11 @@ class QQConfig:
             ambient_heard=_int(env, "QQ_AMBIENT_HEARD", 8),
             ambient_sticker_p=_float(env, "QQ_AMBIENT_STICKER_P", 0.3),
             ambient_own_p=_float(env, "QQ_AMBIENT_OWN_P", 0.35),
+            ambient_voice_p=_float(env, "QQ_AMBIENT_VOICE_P", 0.0),
             ambient_check=_float(env, "QQ_AMBIENT_CHECK", 300.0),
             ambient_daily=_int(env, "QQ_AMBIENT_DAILY", 10),
             ambient_idle=_float(env, "QQ_AMBIENT_IDLE", 0.0),
+            topics=_flag(env, "QQ_TOPICS", True),
             called=_flag(env, "QQ_CALLED", True),
             stickers=_flag(env, "QQ_STICKERS", True),
             sticker_dir=(env.get("QQ_STICKER_DIR") or "").strip(),

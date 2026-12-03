@@ -33,6 +33,8 @@ DEFAULTS = {
     "SCCORE_STORIES": "off",
     "SCCORE_CALL": "auto",
     "SCCORE_EMBEDDING_MODEL": "Qwen/Qwen3-Embedding-0.6B",
+    "SCCORE_FREQUENCY_PENALTY": "0.25",
+    "SCCORE_PRESENCE_PENALTY": "0.25",
 }
 
 
@@ -94,11 +96,30 @@ class Settings:
     embedding_model: str = "Qwen/Qwen3-Embedding-0.6B"
     fish_key: str = ""
     fish_base_url: str = ""
+    fish_proxy: str = ""
+    """合成语音时走的 HTTP 代理，例如 `http://192.168.1.14:7890`。空 = 直连。
+
+    单独一个变量，不是 `HTTPS_PROXY`：这台机器连 Fish Audio 要走代理，连 chat LLM 走直连
+    ——国内域名绕一圈代理只会更慢，绕不好还会失败。只有 `Voice` 读它。"""
+    fish_model: str = "s3-pro-free"
+    """Fish Audio 的模型。**这一项决定像不像。**
+
+    名字和上游 `eidolon-sc` 的 `FishAudioModel` 一致：`s2.1-pro-free`（默认，免费档最新一代）、
+    `s2.1-pro`、`s2-pro`、`drama-3`（能读 `<whisper>` 这类配对标签，按字符计费）、`s1`（旧）。"""
     timezone: str = "Asia/Tokyo"
     """她的一天从哪一点开始：记忆、额度、空间日历、群里的作息，全按这个时区。
 
     默认日本（UTC+9），因为**她是日本人**——她的「深夜」「早上」「该睡了」都是日本时间，
     顺着部署地算等于让她活在中国时间里。她不需要知道群里的钟怎么走。"""
+    frequency_penalty: float = 0.25
+    """重复词的惩罚（0–2，OpenAI 兼容）。0 = 不管。
+
+    模型在一轮里反复用同样的词是「AI 味」的一半来源：她会在**同一个晚上**翻来覆去用「灯饰」
+    「关东煮」这种最典型的意象，因为那是训练语料里最高频的冬季词。给一点惩罚，让它换词。
+    设太高会把正常的助词也罚掉，读起来结巴——0.2–0.3 是温和值。"""
+    presence_penalty: float = 0.25
+    """已经出现过的词再出现时的惩罚（0–2）。和 `frequency_penalty` 一起用：一个管「说过的词」，
+    一个管「说过的话题」。同样 0.2–0.3 温和起步。"""
 
     @classmethod
     def from_env(
@@ -146,8 +167,12 @@ class Settings:
             or DEFAULTS["SCCORE_EMBEDDING_MODEL"],
             fish_key=env.get("FISH_AUDIO_API_KEY", "").strip(),
             fish_base_url=env.get("FISH_AUDIO_BASE_URL", "").strip(),
+            fish_proxy=env.get("FISH_AUDIO_PROXY", "").strip(),
+            fish_model=_fish_model(env),
             timezone=env.get("SCCORE_TIMEZONE", DEFAULTS["SCCORE_TIMEZONE"]).strip()
             or DEFAULTS["SCCORE_TIMEZONE"],
+            frequency_penalty=_float(env, "SCCORE_FREQUENCY_PENALTY"),
+            presence_penalty=_float(env, "SCCORE_PRESENCE_PENALTY"),
         )
 
 
@@ -171,6 +196,40 @@ def _choice(env: Mapping[str, str], name: str, allowed: tuple[str, ...]) -> str:
     raw = env.get(name, DEFAULTS[name]).strip().lower()
     if raw not in allowed:
         raise RuntimeError(f"环境变量 {name} 只能是 {'、'.join(allowed)}，而不是 {raw}")
+    return raw
+
+
+FISH_MODELS: tuple[str, ...] = (
+    "s3-pro-free",
+    "s3-pro",
+    "s2.1-pro-free",
+    "s2.1-pro",
+    "s2-pro",
+    "drama-3",
+    "s1",
+)
+"""Fish Audio 的模型名。
+
+`s3-pro-free` 排第一（20261203）：S3 Pro 的免费档，同一套语气语法，方括号指令执行得比
+`s2.1-pro` 明显（实测 `[laughing loudly]` 让它多笑 1.4 秒，s2.1 只多 0.2 秒），配对标签
+`<whisper>` 也认。它的 `latency` 不能用 `low`。
+
+`s2.1-pro-free` 留在清单里只是为了让旧部署的 `.env` 不炸：官方模型清单里已经不再列它，
+新配的部署不该再写这个名字。`s1` 2026-12-31 退役，之后请求会被当成 `s3-pro` 计费。
+"""
+
+
+def _fish_model(env: Mapping[str, str]) -> str:
+    """A listed model name, or a startup error naming the ones that exist.
+
+    Not `_choice`: that lowercases, and a model name that silently changed case would be a
+    404 from Fish Audio at the worst possible moment (mid-reply) instead of here.
+    """
+    raw = (env.get("FISH_AUDIO_MODEL") or "").strip() or FISH_MODELS[0]
+    if raw not in FISH_MODELS:
+        raise RuntimeError(
+            f"环境变量 FISH_AUDIO_MODEL 只能是 {'、'.join(FISH_MODELS)}，而不是 {raw}"
+        )
     return raw
 
 
