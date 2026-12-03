@@ -1760,7 +1760,7 @@ class QQChannel:
         if not line:
             return False
         # 哪一副嗓子说这一句。没有 `voices.toml` 的角色直接是默认音色——不比对、不记日志。
-        line_voice = self._voice_for(line, voice_id)
+        line_voice = await self._voice_for(line, voice_id)
         try:
             audio = await asyncio.to_thread(voice.speak, line, line_voice)
         except Exception as exc:
@@ -1781,19 +1781,24 @@ class QQChannel:
         self.log(f"qq: 用语音说了一句（{_clip(subtitle)}）")
         return True
 
-    def _voice_for(self, said: str, default: str) -> str:
+    async def _voice_for(self, said: str, default: str) -> str:
         """这一句用她哪副嗓子。没有 `voices.toml` 的角色原样返回默认 id。
 
-        只比对记号，不问模型：这句话已经写出来了，她用了哪个记号就是哪副嗓子在说话。
-        问判官只会多一次请求，而且判官看不见这一句——它读的是对方的话。
+        两条路：这一句里有她自己定的记号就直接用；没有就把这句话交给判官，照 `when`
+        判一次。**记号只是加速，不是判据**——不写记号的声线也判得出来，只是多问一句。
         """
         host = getattr(self.app, "host", None)
         plugin = host.plugin("voicelines") if host is not None else None
         if plugin is None:
             return default
         try:
-            return str(plugin.voice_id(said, default) or default)
-        except Exception:  # 包写坏了：退回默认音色，语音照发
+            return str(
+                await plugin.decide(
+                    said, judge=getattr(self.app, "judge", None), default=default
+                )
+                or default
+            )
+        except Exception:  # 包写坏了、判官挂了：退回默认音色，语音照发
             return default
 
     def _voice_maybe(self) -> bool:
