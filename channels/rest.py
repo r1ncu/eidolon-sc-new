@@ -38,10 +38,15 @@ BIRTHDAY_LATE_HOURS = 2
 """生日那一晚多熬几小时（默认两小时）。
 
 生日是她自己的日子：`characters.toml` 里写了 `birthday` 之后，那一晚的睡觉钟点往后推这么久，
-不看第二天上不上班。哪一晚算生日按**上床那一晚**：12 月 4 日出生的人，4 号晚上到 5 号凌晨
-都还在过生日。和休息日那个骰子不叠加——取两者里更晚的那个，仍然受 `MAX_LATE_HOURS` 封顶
-（不然生日会变成通宵）。角色可以在 `voice/night.toml` 的 `[rest] birthday_late` 改时长，
-写 0 就是「这位不过生日」。
+不看第二天上不上班。
+
+**哪一晚算生日：日期跨进生日的那一晚。** 12 月 4 日出生的人，3 号晚上熬到 4 号凌晨——
+午夜一过就是她的生日，人得是醒着的，第一句「おめでとう」不能等她睡醒才看到。4 号晚上不算，
+那时候生日已经过完了。（原先按「生日当天的晚上」算，于是 4 号 00:00 那一刻她 23:00 就睡了，
+凌晨来道贺的人只会把她吵醒一次，问她是不是搞错了日期。）
+
+和休息日那个骰子不叠加——取两者里更晚的那个，仍然受 `MAX_LATE_HOURS` 封顶（不然生日会变成
+通宵）。角色可以在 `voice/night.toml` 的 `[rest] birthday_late` 改时长，写 0 就是「这位不过生日」。
 """
 
 NIGHT_NOTE = """【这个点你已经睡了】现在是 {when}。你早就躺下、已经睡着了，这一条把你吵醒了。
@@ -205,7 +210,7 @@ class RestSchedule:
         「今晚能不能熬」取决于明天要不要上班，而不是今天上没上过班——周五晚上一样是熬夜的
         晚上，周日晚上不是。
 
-        生日那一晚不看明天：往后推 `BIRTHDAY_LATE_HOURS`（`night.toml` 可改）。和骰子取更晚的
+        生日前夜不看明天：往后推 `BIRTHDAY_LATE_HOURS`（`night.toml` 可改）。和骰子取更晚的
         那个，不是相加——两个理由撞在一起不该变成通宵。
         """
         sleep_h, wake_h = self._rest_hours()
@@ -219,7 +224,7 @@ class RestSchedule:
         birthday = self._birthday_late(evening)
         if birthday > late:
             late = birthday
-            self._note_birthday(evening, bed_hour + late)
+            self._note_birthday(evening, evening + timedelta(days=1), bed_hour + late)
         return self._bed(evening, bed_hour, wake_h) + timedelta(hours=late)
 
     def _birthday(self) -> tuple[int, int] | None:
@@ -234,24 +239,30 @@ class RestSchedule:
             return None
 
     def _birthday_late(self, evening: date) -> int:
-        """生日那一晚能多熬几小时；不是生日、或者没人写生日，就是 0。"""
+        """生日前夜能多熬几小时；不是生日前夜、或者没人写生日，就是 0。
+
+        「生日前夜」= `evening + 1 day` 就是她的生日：这一觉跨过午夜，醒来之前日期已经变了。
+        生日当天的晚上不算——那一天过完了，没有再熬的理由。
+        """
         birthday = self._birthday()
-        if birthday is None or (evening.month, evening.day) != birthday:
+        if birthday is None:
+            return 0
+        turning = evening + timedelta(days=1)
+        if (turning.month, turning.day) != birthday:
             return 0
         rule = self._host._night.birthday_late
         hours = rule if rule >= 0 else BIRTHDAY_LATE_HOURS
         return max(0, min(MAX_LATE_HOURS, hours))
 
-    def _note_birthday(self, evening: date, clock_hour: int) -> None:
-        """生日这一晚打一行日志；一夜只打一次（`resting()` 每轮都会问一次几点睡）。"""
+    def _note_birthday(self, evening: date, when: date, clock_hour: int) -> None:
+        """生日前夜打一行日志；一夜只打一次（`resting()` 每轮都会问一次几点睡）。"""
         noted = self.__dict__.setdefault("_birthday_noted", set())
         if evening in noted:
             return
         noted.add(evening)
         self._host.log(
-            f"qq: 她的生日（{evening.month:02d}-{evening.day:02d}）这一晚，"
-            f"晚一点睡，{clock_hour % 24:02d}:00"
-            + ("（次日）" if clock_hour >= 24 else "")
+            f"qq: 她的生日（{when.month:02d}-{when.day:02d}）就快到了，这一晚晚点睡，"
+            f"{clock_hour % 24:02d}:00" + ("（次日）" if clock_hour >= 24 else "")
         )
 
     def _late_hours(self, evening: date) -> int:

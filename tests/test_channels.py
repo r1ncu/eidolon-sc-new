@@ -6066,29 +6066,43 @@ class TestTheHoursSheKeeps(AmbientCase):
         roster._by_id["test"] = replace(roster.character("test"), birthday=(month, day))
 
     def test_a_birthday_night_is_not_over_at_eleven(self):
-        """生日那一晚不看第二天上不上班：周三（明天周四要上班）也往后推两小时。"""
+        """生日那一晚不看第二天上不上班：周三（明天周四要上班）也往后推两小时。
+
+        这一晚是**跨进生日的那一晚**：10-28 生日 → 10-27 晚上熬到 10-28 凌晨，
+        午夜一过就是她的生日。10-28 当天晚上不再推迟，生日已经过完了。
+        """
         self.config()
         self.birthday(10, 28)
-        self.assertFalse(self.channel.resting(self.local(2026, 10, 28, 23, 30)), "生日还没睡")
-        self.assertFalse(self.channel.resting(self.local(2026, 10, 29, 0, 30)), "还在过生日")
-        self.assertTrue(self.channel.resting(self.local(2026, 10, 29, 1, 30)), "两点前睡了")
-        self.assertFalse(self.channel.resting(self.local(2026, 10, 29, 9, 0)), "早上还是九点醒")
+        self.assertFalse(self.channel.resting(self.local(2026, 10, 27, 23, 30)), "生日前一晚还没睡")
+        self.assertFalse(self.channel.resting(self.local(2026, 10, 28, 0, 30)), "日期变了，还在过生日")
+        self.assertTrue(self.channel.resting(self.local(2026, 10, 28, 1, 30)), "一点半睡了")
+        self.assertFalse(self.channel.resting(self.local(2026, 10, 28, 9, 0)), "早上还是九点醒")
+        self.assertTrue(
+            self.channel.resting(self.local(2026, 10, 28, 23, 30)),
+            "生日当天的晚上不推迟：那一天过完了",
+        )
 
     def test_another_days_birthday_changes_nothing(self):
         self.config()
-        self.birthday(10, 29)
+        self.birthday(10, 30)
         self.assertTrue(self.channel.resting(self.local(2026, 10, 28, 23, 30)))
 
     def test_the_birthday_grace_is_a_floor_not_an_extra(self):
-        """休息日骰子掷到 0，生日仍然保底两小时；掷到 3 就按 3，不相加。"""
+        """休息日骰子掷到 0，生日仍然保底两小时；掷到 3 就按 3，不相加。
+
+        生日前一夜都必须落在「第二天休息」的晚上，骰子才用得上：
+        10-31 生日 → 10-30 周五；11-07 生日 → 11-06 周五。两个不同的夜，
+        免得撞上 `_sleep_memo`（同一夜只认第一次读到的数）。
+        """
         self.config()
-        self.birthday(10, 30)
+        self.birthday(10, 31)
         self.dice("2026-10-30", 0)
         self.assertFalse(self.channel.resting(self.local(2026, 10, 30, 23, 30)), "生日保底两小时")
+        self.assertFalse(self.channel.resting(self.local(2026, 10, 31, 0, 30)))
         self.assertTrue(self.channel.resting(self.local(2026, 10, 31, 1, 30)))
+        self.birthday(11, 7)
         self.dice("2026-11-06", 3)
-        self.birthday(11, 6)
-        self.assertFalse(self.channel.resting(self.local(2026, 11, 7, 1, 0)), "掷到 3 就熬 3 小时")
+        self.assertFalse(self.channel.resting(self.local(2026, 11, 7, 1, 30)), "掷到 3 就熬 3 小时")
         self.assertTrue(self.channel.resting(self.local(2026, 11, 7, 2, 30)))
 
     def test_a_character_can_skip_her_own_birthday(self):
@@ -6096,15 +6110,15 @@ class TestTheHoursSheKeeps(AmbientCase):
         self.config()
         self.birthday(10, 28)
         self.channel._night = pack_file.NightRule(work=23, wake=9, birthday_late=0)
-        self.assertTrue(self.channel.resting(self.local(2026, 10, 28, 23, 30)))
+        self.assertTrue(self.channel.resting(self.local(2026, 10, 27, 23, 30)))
 
     def test_the_birthday_grace_still_stops_at_three(self):
         """写多大都不通宵：封顶 `MAX_LATE_HOURS`（凌晨三点）。"""
         self.config()
         self.birthday(10, 28)
         self.channel._night = pack_file.NightRule(work=23, wake=9, birthday_late=9)
-        self.assertFalse(self.channel.resting(self.local(2026, 10, 29, 2, 59)))
-        self.assertTrue(self.channel.resting(self.local(2026, 10, 29, 3, 1)))
+        self.assertFalse(self.channel.resting(self.local(2026, 10, 28, 2, 59)))
+        self.assertTrue(self.channel.resting(self.local(2026, 10, 28, 3, 1)))
 
     def test_a_bedtime_after_midnight_belongs_to_the_next_day(self):
         """凌晨 1 点才睡的人：正午问「睡了吗」，不能答「在睡」。
