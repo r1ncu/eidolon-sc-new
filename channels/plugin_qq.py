@@ -324,6 +324,7 @@ class QQService(Plugin):
             "why": self.problem,
             "group": self.config.groups[0] if self.config.groups else "",
             "private": self.config.private,
+            "private_open": bool(self.config.private and self.config.private_open),
             "ambient": self.config.ambient,
             "stickers": self.pack.count(),
             "character": self.config.character,

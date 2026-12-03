@@ -21,6 +21,13 @@ class QQConfig:
     owners: tuple[str, ...] = ()
     private: bool = False
     private_ids: tuple[str, ...] = ()
+    private_open: bool = False
+    """私聊对**所有人**开放，不只看 `private_ids` / `owners`。
+
+    群临时会话也算：没加好友、从群里点进来的人，OneBot 一样按私聊事件送过来。
+    默认关——那份名单是刻意的（她私下的那面只给制作人听）；这是给「就想让别人也能找她
+    说话」的部署准备的一个显式开关。只在 `private` 开着时有意义，单独打开不会接私聊。
+    """
     ignore: tuple[str, ...] = ()
     image: bool = False
     image_kind: str = "fake"
@@ -248,6 +255,7 @@ class QQConfig:
             owners=_list(env, "QQ_OWNER_IDS"),
             private=_flag(env, "QQ_PRIVATE", False),
             private_ids=_list(env, "QQ_PRIVATE_IDS"),
+            private_open=_flag(env, "QQ_PRIVATE_OPEN", False),
             ignore=_list(env, "QQ_IGNORE_IDS"),
             bots=_pairs(env, "QQ_BOTS"),
             image=_flag(env, "QQ_IMAGE", False),
@@ -342,8 +350,8 @@ class QQConfig:
         if self.groups:
             parts.append("群 " + ", ".join(self.groups))
         if self.private:
-            who = self.private_ids or self.owners
-            parts.append("私聊" + (f"（{', '.join(who)}）" if who else ""))
+            who = "所有人" if self.private_open else ", ".join(self.private_ids or self.owners)
+            parts.append("私聊" + (f"（{who}）" if who else ""))
         return " / ".join(parts) or "无目标"
 
     def may_direct(self, qq_id: str) -> bool:
@@ -352,9 +360,14 @@ class QQConfig:
         Private chat is opt-in and named: a bot that answers any stranger who adds it is a
         bot that answers spam, and the register it uses there is the one she only uses with
         the producer — so the list has to be short and deliberate.
+
+        `private_open`（`QQ_PRIVATE_OPEN`）是那个「刻意」的反面：名单不再管用，谁都能来
+        找她说话，包括群临时会话（没加好友）。它是显式的——默认仍然只认名单。
         """
         if not self.private:
             return False
+        if self.private_open:
+            return True
         allowed = self.private_ids or self.owners
         return str(qq_id) in allowed
 

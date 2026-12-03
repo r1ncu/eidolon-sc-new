@@ -97,6 +97,7 @@ QQ 的语音条上限是 60 秒，日语大约 150 字就顶到了。主动搭�
 SWITCHES: tuple[tuple[str, str], ...] = (
     ("enabled", "enabled"),
     ("private", "private"),
+    ("private_open", "private_open"),
     ("called", "called"),
     ("ambient", "ambient"),
     ("stickers", "stickers"),
@@ -401,6 +402,11 @@ class QQChannel:
         # 她说出去的每一句都要有个号：QQ 的「引用」只带 id，不带正文。Outbox 可能是在外面
         # 建好传进来的（QQ 插件就是这么做的），所以这里统一挂上，而不是只写在构造参数里。
         self.outbox.keep(self._keep_quote)
+        # 群临时会话（没加好友、从群里点进来）回复时要带上是哪个群：OneBot 的
+        # `send_private_msg` 靠 `group_id` 才能把这条落回那条临时会话。普通私聊返回空，
+        # Outbox 就不带这个参数，行为一点不变。
+        self.outbox.temp_group_of = self._temp_group_of
+        self._temp_groups: dict[str, str] = {}
         self.pack = stickers
         # Refusals are words, so they are the character's and not the module's: a deployment
         # that wrote `<id>-refusals.toml` gets its own, everyone else gets the plain fallback.
@@ -1004,10 +1010,16 @@ class QQChannel:
         qq_id = str(event.get("user_id") or "")
         if not self._ours(qq_id):
             return
+        group = self._remember_temp_group(qq_id, event)
         if not self.config.may_direct(qq_id):
             # Name-checked on purpose: a bot that answers any stranger who adds it is a bot
             # that answers spam, and this is the register she only uses with the producer.
-            self.log(f"qq: private from {qq_id} ignored (QQ_PRIVATE_IDS)")
+            # 想放开就把 `QQ_PRIVATE_OPEN` 打开（网页上也能拨），那时候这里不再拦人。
+            why = "QQ_PRIVATE_IDS" if self.config.private else "QQ_PRIVATE=0"
+            self.log(
+                f"qq: private from {qq_id} ignored ({why})"
+                + (f"［群 {group} 的临时会话］" if group else "")
+            )
             return
         message = event.get("message")
         if isinstance(message, str):
@@ -1028,6 +1040,30 @@ class QQChannel:
 
     def _ours(self, qq_id: str) -> bool:
         return bool(qq_id) and qq_id != str(self.config.self_id) and qq_id not in self.config.ignore
+
+    _TEMP_SUBTYPES = ("group", "group_temp", "grouptemp", "temp")
+    """群临时会话在 OneBot 里的 `sub_type`。各实现写法不一，认得出来就行。"""
+
+    def _remember_temp_group(self, qq_id: str, event: dict[str, Any]) -> str:
+        """记下这条群临时会话是从哪个群点进来的——回复时要靠它落回那条会话。
+
+        群临时会话（没加好友、从群里点头像进来的）在 OneBot 里是 `message_type=private`，
+        `sub_type` 写成 `group` 或 `group_temp`，并且带 `group_id`。真正的私聊没有这些，
+        返回空字符串，`Outbox` 就不会带 `group_id`，普通私聊的行为一点不变。
+        """
+        if str(event.get("sub_type") or "").lower() not in self._TEMP_SUBTYPES:
+            return ""
+        sender = event.get("sender") or {}
+        group = str(event.get("group_id") or sender.get("group_id") or "")
+        if group:
+            self._temp_groups[str(qq_id)] = group
+            while len(self._temp_groups) > 200:  # 只留最近的一小撮，别让一张表长到天边
+                self._temp_groups.pop(next(iter(self._temp_groups)))
+        return group
+
+    def _temp_group_of(self, qq_id: str) -> str:
+        """这个人上一次从哪个群点进来；普通私聊的人没有记录，返回空。"""
+        return self._temp_groups.get(str(qq_id), "")
 
     def _unaddressed(self, text: str) -> str:
         """The sentence with the name it was addressed to taken off the front.
@@ -2738,6 +2774,7 @@ def status(channel: QQChannel) -> dict[str, Any]:
         "connected": bool(getattr(channel.client, "connected", False)),
         "groups": list(channel.config.groups),
         "private": channel.config.private,
+        "private_open": bool(channel.config.private and channel.config.private_open),
         "ambient": channel.config.ambient,
         "ambient_today": sum(channel._ambient_used_all().values()),
         "ambient_by_group": channel._ambient_used_all(),

@@ -992,6 +992,59 @@ class TestPrivate(ChannelCase):
         self.assertEqual(self.client.calls, [])
         self.assertEqual(self.channel.identities.count(), 0)
 
+    async def test_anyone_may_write_once_private_is_open(self):
+        """`private_open` 打开之后名单不再管用：没在 `owners` 里的人也被接。"""
+        self.channel.config = QQConfig(
+            enabled=True, groups=(), self_id="999", owners=("42",),
+            private=True, private_open=True, character="test",
+            merge_seconds=0.0, member_cooldown=3600.0,
+        )
+        await self.say(direct("はじめまして", qq="43", message_id="d43"))
+        self.assertTrue(self.client.texts, "开放之后陌生人这句话要有回应")
+        action, params = self.client.calls[0]
+        self.assertEqual(action, "send_private_msg")
+        self.assertEqual(params["user_id"], "43")
+
+    async def test_a_group_temp_session_is_answered_and_its_group_remembered(self):
+        """没加好友、从群里点进来的人：`sub_type=group` + `group_id`。
+
+        这一条要能接上，也要记住是哪个群——回复的时候 `Outbox` 会用它。
+        """
+        self.channel.config = QQConfig(
+            enabled=True, groups=(), self_id="999", owners=("42",),
+            private=True, private_open=True, character="test",
+            merge_seconds=0.0, member_cooldown=3600.0,
+        )
+        payload = direct("よお", qq="43", message_id="t1")
+        payload["sub_type"] = "group"
+        payload["group_id"] = 100
+        await self.say(payload)
+        self.assertEqual(self.channel._temp_group_of("43"), "100")
+        action, params = self.client.calls[0]
+        self.assertEqual(action, "send_private_msg")
+        self.assertEqual(params["user_id"], "43")
+        self.assertNotIn("group_id", params, "第一次先按普通私聊发，收不下再带上")
+
+    async def test_a_temp_session_retries_with_the_group_it_came_from(self):
+        """临时会话常常要 `group_id` 才认路：第一次不带，失败后带上再试一次。"""
+        self.outbox._gap = (0.0, 0.0)
+        self.outbox._retries = 2  # 这个夹具默认不重试；这条用例要的正是第二次
+        self.channel._temp_groups["43"] = "100"
+        seen: list[tuple[str, dict]] = []
+
+        async def call(action: str, **params):
+            seen.append((action, params))
+            if "group_id" not in params:
+                raise RuntimeError("temp session needs group_id")
+            return {"message_id": 1}
+
+        self.outbox._call = call
+        said = await self.outbox._deliver("43", "よお", "", "", private=True)
+        self.assertEqual(said, "1")
+        self.assertEqual(len(seen), 2)
+        self.assertNotIn("group_id", seen[0][1], "第一次和普通私聊完全一样")
+        self.assertEqual(seen[1][1]["group_id"], "100")
+
     async def test_private_chat_stays_off_unless_asked_for(self):
         self.channel.config = QQConfig(
             enabled=True, groups=("100",), self_id="999", owners=("42",),
@@ -1084,6 +1137,17 @@ class PrivateConfigCase(unittest.TestCase):
         config = QQConfig(owners=("42",), private=True)
         self.assertTrue(config.may_direct("42"))
         self.assertFalse(config.may_direct("43"))
+
+    def test_private_open_lets_anyone_in_even_when_a_list_exists(self):
+        config = QQConfig(owners=("42",), private=True, private_ids=("77",), private_open=True)
+        self.assertTrue(config.may_direct("77"))
+        self.assertTrue(config.may_direct("888"), "名单不再拦人")
+        self.assertIn("所有人", config.where())
+
+    def test_private_open_does_nothing_while_private_is_off(self):
+        """它是挂在私聊下面的一个开关，不是私聊的替代品。"""
+        config = QQConfig(owners=("42",), private_open=True)
+        self.assertFalse(config.may_direct("888"))
 
     def test_a_channel_with_only_private_chat_can_start(self):
         config = QQConfig(enabled=True, self_id="999", private=True, character="someone")

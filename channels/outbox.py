@@ -100,6 +100,13 @@ class Outbox:
         self._last = 0.0
         self.sent = 0
         self.failed = 0
+        self.temp_group_of: Callable[[str], str] | None = None
+        """群临时会话是哪个群：`qq_id -> group_id`，通道在构造后挂上来。
+
+        没挂、或者这个人不是临时会话，就返回空——那时 `send_private_msg` 不带 `group_id`，
+        普通私聊的行为一点不变。挂上了才在第二次尝试时带上：第一次先按普通私聊发，
+        NapCat 收下了就算了；收不下（临时会话常常要 group_id 才认路）再带上重试一次。
+        """
 
     def migrations(self) -> Sequence[str]:
         return SCHEMA
@@ -274,10 +281,22 @@ class Outbox:
         self, target: str, message: list[dict[str, Any]], private: bool, *, retries: int | None = None
     ) -> str:
         last: Exception | None = None
-        for attempt in range((self._retries if retries is None else retries) + 1):
+        tries = self._retries if retries is None else retries
+        group_hint = ""
+        if private and self.temp_group_of is not None:
+            try:
+                group_hint = self.temp_group_of(target) or ""
+            except Exception:  # 一个查不到的群不该让这条消息发不出去
+                group_hint = ""
+        for attempt in range(tries + 1):
             try:
                 if private:
-                    data = await self._call("send_private_msg", user_id=target, message=message)
+                    params: dict[str, Any] = {"user_id": target, "message": message}
+                    # 第一次不带 group_id（普通私聊就吃这一条），重试时才把
+                    # 「这是从哪个群点进来的」告诉 NapCat。
+                    if group_hint and attempt:
+                        params["group_id"] = group_hint
+                    data = await self._call("send_private_msg", **params)
                 else:
                     data = await self._call("send_group_msg", group_id=target, message=message)
                 return _said_id(data)
