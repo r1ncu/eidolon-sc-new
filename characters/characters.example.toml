@@ -16,7 +16,7 @@ name_romaji = "Aoi Mio"
 # work = "sample"
 # 一句话介绍：对话列表里显示，也会进提示词。
 intro = "示例角色：二十七岁，剧场的技术主管。话少，笑起来才看得出年纪。"
-# 她的生日（可选），"MM-DD"。目前只影响作息：生日那一晚允许晚一点睡（默认两小时，
+# 她的生日（可选），"MM-DD"。目前只影响作息：**跨进生日的那一晚**允许晚一点睡（默认两小时，
 # `packs/<id>/voice/night.toml` 的 `[rest] birthday_late` 可改，写 0 就是不过生日）。
 birthday = "12-04"
 color = "#7fb3d5"
